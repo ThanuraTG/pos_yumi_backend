@@ -1,15 +1,23 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { CustomerIdService } from '../customers/customer-id.service';
+import { CustomersService } from '../customers/customers.service';
 import { CreatePrescriptionDto, UpdatePrescriptionStatusDto } from './dto/create-prescription.dto';
 import { PrescriptionStatus, Prisma } from '@prisma/client';
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomBytes } from 'crypto';
+import { parseBigInt, parseValidDate } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class PrescriptionsService {
   private readonly logger = new Logger(PrescriptionsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly customerIdService: CustomerIdService,
+    private readonly customersService: CustomersService
+  ) {}
 
   async findAll(search?: string, status?: PrescriptionStatus) {
     const where: Prisma.PrescriptionWhereInput = {
@@ -60,8 +68,9 @@ export class PrescriptionsService {
   }
 
   async findOne(id: string) {
+    const rxId = parseBigInt(id, 'Prescription ID');
     const prescription = await this.prisma.prescription.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: rxId },
       include: {
         patient: {
           include: {
@@ -112,13 +121,16 @@ export class PrescriptionsService {
         fs.mkdirSync(uploadsDir, { recursive: true });
       }
 
-      const filename = `rx-scan-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}.${ext}`;
+      const filename = `rx-scan-${Date.now()}-${randomBytes(4).toString('hex')}.${ext}`;
       const filePath = path.join(uploadsDir, filename);
 
       const buffer = Buffer.from(rawBase64, 'base64');
+      if (!buffer.length) {
+        throw new BadRequestException('Invalid empty scan image payload');
+      }
       fs.writeFileSync(filePath, buffer);
 
-      const relativeUrl = `/uploads/prescriptions/${filename}`;
+      const relativeUrl = `/api/v1/prescriptions/scans/${filename}`;
       this.logger.log(`Prescription scan saved to ${filePath} (${relativeUrl})`);
 
       return {
@@ -131,41 +143,39 @@ export class PrescriptionsService {
     }
   }
 
+  resolveScanFilePath(filename: string): string {
+    const safeName = path.basename(filename || '');
+    if (!safeName || safeName !== filename || !/^[a-zA-Z0-9._-]+$/.test(safeName)) {
+      throw new BadRequestException('Invalid scan filename');
+    }
+    const uploadsDir = path.resolve(process.cwd(), 'uploads', 'prescriptions');
+    const resolved = path.resolve(uploadsDir, safeName);
+    if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+      throw new NotFoundException(`Scan file ${safeName} not found`);
+    }
+    return resolved;
+  }
+
   async create(dto: CreatePrescriptionDto) {
     let patient: any = null;
 
-    // 1. If patientId is provided (Existing registered customer/patient)
+    // 1. If patientId is provided (must match an existing Patient record)
     if (dto.patientId) {
+      const targetId = parseBigInt(dto.patientId, 'Patient ID');
       patient = await this.prisma.patient.findUnique({
-        where: { id: BigInt(dto.patientId) },
+        where: { id: targetId },
         include: { customer: true }
       });
-
       if (!patient) {
-        const customer = await this.prisma.customer.findUnique({
-          where: { id: BigInt(dto.patientId) },
-          include: { patients: true }
-        });
-        if (customer) {
-          if (customer.patients && customer.patients.length > 0) {
-            patient = customer.patients[0];
-          } else {
-            patient = await this.prisma.patient.create({
-              data: {
-                customerId: customer.id,
-                fullName: customer.name
-              },
-              include: { customer: true }
-            });
-          }
-        }
+        throw new NotFoundException(`Patient ID ${dto.patientId} not found`);
       }
     }
 
     // 2. If no patientId or not found, handle Unregistered / Walk-in Customer
     if (!patient) {
       const walkInName = dto.customerName?.trim() || 'Walk-in Customer';
-      const walkInPhone = dto.customerPhone?.trim() || `07${Math.floor(10000000 + Math.random() * 90000000)}`;
+      const rawPhone = dto.customerPhone?.trim() || `07${Math.floor(10000000 + Math.random() * 90000000)}`;
+      const walkInPhone = this.customersService.normalizePhone(rawPhone);
 
       // Check if a customer already exists with this phone number
       let customer = await this.prisma.customer.findFirst({
@@ -174,9 +184,8 @@ export class PrescriptionsService {
       });
 
       if (!customer) {
-        // Generate customer code
-        const codeSuffix = Math.floor(10000 + Math.random() * 90000);
-        const customerCode = `CUST-${codeSuffix}`;
+        // Generate standardized customer code (CUS-0001, ...)
+        const customerCode = await this.customerIdService.generateNextCustomerCode();
 
         customer = await this.prisma.customer.create({
           data: {
@@ -233,7 +242,7 @@ export class PrescriptionsService {
     }
 
     const datePrefix = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+    const randomSuffix = randomBytes(3).toString('hex').toUpperCase();
     const prescriptionCode = `RX-${datePrefix}-${randomSuffix}`;
 
     return await this.prisma.prescription.create({
@@ -242,7 +251,7 @@ export class PrescriptionsService {
         patientId: patient.id,
         doctorName: dto.doctorName.trim(),
         doctorSlmcNo: dto.doctorSlmcNo?.trim() || null,
-        prescriptionDate: new Date(dto.prescriptionDate),
+        prescriptionDate: parseValidDate(dto.prescriptionDate, 'Prescription date'),
         imageAttachmentUrl: dto.imageAttachmentUrl || null,
         totalRefills: dto.totalRefills ? Number(dto.totalRefills) : 1,
         dispensedRefills: 0,
@@ -260,25 +269,27 @@ export class PrescriptionsService {
   }
 
   async verify(id: string) {
+    const rxId = parseBigInt(id, 'Prescription ID');
     const rx = await this.prisma.prescription.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: rxId }
     });
     if (!rx) throw new NotFoundException(`Prescription ${id} not found`);
 
     return await this.prisma.prescription.update({
-      where: { id: BigInt(id) },
+      where: { id: rxId },
       data: { status: PrescriptionStatus.VERIFIED }
     });
   }
 
   async updateStatus(id: string, dto: UpdatePrescriptionStatusDto) {
+    const rxId = parseBigInt(id, 'Prescription ID');
     const rx = await this.prisma.prescription.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: rxId }
     });
     if (!rx) throw new NotFoundException(`Prescription ${id} not found`);
 
     return await this.prisma.prescription.update({
-      where: { id: BigInt(id) },
+      where: { id: rxId },
       data: {
         status: dto.status,
         clinicalNotes: dto.notes ? `${rx.clinicalNotes || ''}\n[Status update]: ${dto.notes}` : rx.clinicalNotes

@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { BatchStatus, PurchaseStatus } from '@prisma/client';
+import { parseValidDate } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class ReportsService {
@@ -7,13 +9,26 @@ export class ReportsService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async getSalesReport(dateFrom?: string, dateTo?: string) {
-    const where: any = { status: 'COMPLETED' };
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
+  private parseDateRange(dateFrom?: string, dateTo?: string) {
+    if (!dateFrom && !dateTo) return undefined;
+    const range: any = {};
+    if (dateFrom) {
+      const from = parseValidDate(dateFrom, 'Start date');
+      from.setHours(0, 0, 0, 0);
+      range.gte = from;
     }
+    if (dateTo) {
+      const to = parseValidDate(dateTo, 'End date');
+      to.setHours(23, 59, 59, 999);
+      range.lte = to;
+    }
+    return range;
+  }
+
+  async getSalesReport(dateFrom?: string, dateTo?: string) {
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
+    const where: any = { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } };
+    if (dateRange) where.createdAt = dateRange;
 
     const sales = await this.prisma.sale.findMany({
       where,
@@ -22,18 +37,28 @@ export class ReportsService {
         items: {
           include: { medicine: { select: { name: true, brandName: true } } }
         },
+        salesReturns: {
+          select: { refundTotal: true }
+        },
         payments: true
       },
       orderBy: { createdAt: 'desc' }
     });
 
-    const totalRevenue = sales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+    const grossRevenue = sales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+    const totalRefunds = sales.reduce(
+      (sum, s) => sum + s.salesReturns.reduce((rSum: number, r: any) => rSum + Number(r.refundTotal || 0), 0),
+      0
+    );
+    const totalRevenue = Math.max(0, grossRevenue - totalRefunds);
     const totalDiscounts = sales.reduce((sum, s) => sum + Number(s.discountAmount), 0);
     const totalTransactions = sales.length;
 
     return {
       summary: {
         totalRevenue,
+        grossRevenue,
+        totalRefunds,
         totalDiscounts,
         totalTransactions,
         averageTicketValue: totalTransactions > 0 ? totalRevenue / totalTransactions : 0
@@ -43,51 +68,73 @@ export class ReportsService {
   }
 
   async getPnlStatement(dateFrom?: string, dateTo?: string) {
-    const dateFilter: any = {};
-    if (dateFrom) dateFilter.gte = new Date(dateFrom);
-    if (dateTo) dateFilter.lte = new Date(dateTo);
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
 
-    const saleWhere: any = { status: 'COMPLETED' };
-    if (dateFrom || dateTo) saleWhere.createdAt = dateFilter;
+    const saleWhere: any = { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } };
+    if (dateRange) saleWhere.createdAt = dateRange;
 
-    // 1. Fetch Sales and Compute Billed Revenue & Exact COGS via snapshots
+    // 1. Fetch Sales and Compute Billed Revenue & Exact COGS factoring returns
     const sales = await this.prisma.sale.findMany({
       where: saleWhere,
-      include: { items: true }
+      include: {
+        items: true,
+        salesReturns: {
+          include: { returnItems: true }
+        }
+      }
     });
 
-    let netRevenue = 0;
+    let grossRevenue = 0;
     let totalCogs = 0;
+    let totalRefunds = 0;
 
     for (const s of sales) {
-      netRevenue += Number(s.grandTotal);
+      grossRevenue += Number(s.grandTotal);
       for (const item of s.items) {
-        totalCogs += Number(item.quantity) * Number(item.unitCostSnapshot);
+        totalCogs += Number(item.quantity) * Number(item.unitCostSnapshot || 0);
+      }
+      for (const ret of s.salesReturns) {
+        totalRefunds += Number(ret.refundTotal || 0);
+        for (const rItem of ret.returnItems) {
+          if (rItem.restockStatus !== 'RESTOCKED') continue;
+          const matchedItem =
+            s.items.find((it) => it.id.toString() === rItem.saleItemId.toString()) ||
+            s.items.find((it) => it.batchId.toString() === rItem.batchId.toString());
+          const costSnapshot = matchedItem ? Number(matchedItem.unitCostSnapshot || 0) : 0;
+          totalCogs = Math.max(0, totalCogs - Number(rItem.returnQuantity) * costSnapshot);
+        }
       }
     }
 
+    const netRevenue = Math.max(0, grossRevenue - totalRefunds);
     const grossProfit = netRevenue - totalCogs;
     const grossMarginPercent = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0;
 
-    // 2. Fetch Operating Expenses
+    // 2. Fetch Operating Expenses (Exclude internal CASH_DROP vault transfers)
     const expenseWhere: any = {};
-    if (dateFrom || dateTo) expenseWhere.expenseDate = dateFilter;
+    if (dateRange) expenseWhere.expenseDate = dateRange;
 
     const expenses = await this.prisma.expense.findMany({
       where: expenseWhere,
       include: { category: true }
     });
 
-    const totalOperatingExpenses = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
+    const operatingExpenses = expenses.filter((e) => e.category?.name !== 'CASH_DROP');
+    const cashDropExpenses = expenses.filter((e) => e.category?.name === 'CASH_DROP');
+    const totalOperatingExpenses = operatingExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
+    const totalCashDrops = cashDropExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
     const netProfit = grossProfit - totalOperatingExpenses;
 
     return {
       financials: {
+        grossRevenue,
+        totalRefunds,
         netRevenue,
         costOfGoodsSold: totalCogs,
         grossProfit,
         grossMarginPercent: Number(grossMarginPercent.toFixed(2)),
         totalOperatingExpenses,
+        totalCashDrops,
         netProfit,
         netMarginPercent: netRevenue > 0 ? Number(((netProfit / netRevenue) * 100).toFixed(2)) : 0,
         currency: this.currency
@@ -108,14 +155,29 @@ export class ReportsService {
 
     let totalValuationAtCost = 0;
     let totalValuationAtRetail = 0;
+    let totalUnitsOnHand = 0;
+    let totalAllUnits = 0;
+    let quarantinedValuationAtCost = 0;
+    let expiredValuationAtCost = 0;
+    const now = new Date();
 
     const items = batches.map((b) => {
       const qoh = Number(b.quantityOnHand);
       const costVal = qoh * Number(b.costPrice);
       const retailVal = qoh * Number(b.sellingPrice);
+      const isExpired = new Date(b.expiryDate) <= now;
+      const isQuarantined = b.status === BatchStatus.QUARANTINED;
 
-      totalValuationAtCost += costVal;
-      totalValuationAtRetail += retailVal;
+      totalAllUnits += qoh;
+      if (isQuarantined) {
+        quarantinedValuationAtCost += costVal;
+      } else if (isExpired) {
+        expiredValuationAtCost += costVal;
+      } else {
+        totalUnitsOnHand += qoh;
+        totalValuationAtCost += costVal;
+        totalValuationAtRetail += retailVal;
+      }
 
       return {
         batchId: b.id,
@@ -128,19 +190,23 @@ export class ReportsService {
         sellingPrice: Number(b.sellingPrice),
         valuationAtCost: costVal,
         valuationAtRetail: retailVal,
-        status: b.status
+        status: b.status,
+        isSaleable: !isExpired && !isQuarantined
       };
     });
 
     return {
       summary: {
         totalBatches: batches.length,
+        totalUnits: totalAllUnits,
+        totalUnitsOnHand,
         totalValuationAtCost,
         totalValuationAtRetail,
-        potentialGrossProfit: totalValuationAtRetail - totalValuationAtCost,
+        quarantinedValuationAtCost,
+        expiredValuationAtCost,
         currency: this.currency
       },
-      items
+      batches: items
     };
   }
 
@@ -200,10 +266,9 @@ export class ReportsService {
       }
     };
 
-    if (dateFrom || dateTo) {
-      where.sale.createdAt = {};
-      if (dateFrom) where.sale.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.sale.createdAt.lte = new Date(dateTo);
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
+    if (dateRange) {
+      where.sale.createdAt = dateRange;
     }
 
     const saleItems = await this.prisma.saleItem.findMany({
@@ -275,11 +340,13 @@ export class ReportsService {
   }
 
   async getPurchasesReport(dateFrom?: string, dateTo?: string) {
-    const where: any = {};
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
+    const where: any = {
+      status: { in: [PurchaseStatus.RECEIVED, PurchaseStatus.PARTIALLY_RECEIVED] },
+      purchaseNumber: { not: { startsWith: 'PO' } }
+    };
+    if (dateRange) {
+      where.createdAt = dateRange;
     }
 
     const purchases = await this.prisma.purchase.findMany({
@@ -303,14 +370,14 @@ export class ReportsService {
       purchases: purchases.map((p) => ({
         id: p.id,
         purchaseNumber: p.purchaseNumber,
-        supplierName: p.supplier.name,
+        supplierName: p.supplier?.name || 'Unknown',
         supplierInvoiceNo: p.supplierInvoiceNo,
         status: p.status,
         totalAmount: Number(p.totalAmount),
         amountPaid: Number(p.amountPaid),
         receivedAt: p.receivedAt,
         itemCount: p.items.length,
-        createdBy: p.creator.fullName
+        createdBy: p.creator?.fullName || 'System'
       }))
     };
   }
@@ -340,8 +407,16 @@ export class ReportsService {
       periodStart = yearStart;
       periodEnd = todayEnd;
     } else if (dateFrom || dateTo) {
-      if (dateFrom) periodStart = new Date(dateFrom);
-      if (dateTo) periodEnd = new Date(dateTo);
+      if (dateFrom) {
+        const from = parseValidDate(dateFrom, 'Start date');
+        from.setHours(0, 0, 0, 0);
+        periodStart = from;
+      }
+      if (dateTo) {
+        const to = parseValidDate(dateTo, 'End date');
+        to.setHours(23, 59, 59, 999);
+        periodEnd = to;
+      }
     } else {
       // all time
       periodStart = undefined;
@@ -351,20 +426,20 @@ export class ReportsService {
     // 1. Sales Summaries (Today, Week, Month)
     const [todaySales, weekSales, monthSales, periodSales] = await Promise.all([
       this.prisma.sale.findMany({
-        where: { status: 'COMPLETED', createdAt: { gte: todayStart, lte: todayEnd } },
-        select: { grandTotal: true }
+        where: { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] }, createdAt: { gte: todayStart, lte: todayEnd } },
+        select: { grandTotal: true, salesReturns: { select: { refundTotal: true } } }
       }),
       this.prisma.sale.findMany({
-        where: { status: 'COMPLETED', createdAt: { gte: weekStart, lte: todayEnd } },
-        select: { grandTotal: true }
+        where: { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] }, createdAt: { gte: weekStart, lte: todayEnd } },
+        select: { grandTotal: true, salesReturns: { select: { refundTotal: true } } }
       }),
       this.prisma.sale.findMany({
-        where: { status: 'COMPLETED', createdAt: { gte: monthStart, lte: todayEnd } },
-        select: { grandTotal: true }
+        where: { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] }, createdAt: { gte: monthStart, lte: todayEnd } },
+        select: { grandTotal: true, salesReturns: { select: { refundTotal: true } } }
       }),
       this.prisma.sale.findMany({
         where: {
-          status: 'COMPLETED',
+          status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] },
           ...(periodStart || periodEnd
             ? {
                 createdAt: {
@@ -382,27 +457,32 @@ export class ReportsService {
               medicine: { select: { id: true, name: true, brandName: true, skuCode: true } }
             }
           },
+          salesReturns: {
+            include: { returnItems: true }
+          },
           payments: true
         },
         orderBy: { createdAt: 'desc' }
       })
     ]);
 
-    const todayRevenue = todaySales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+    const netRevenueOf = (list: any[]) =>
+      list.reduce((sum, s) => {
+        const ret = (s.salesReturns || []).reduce((r: number, x: any) => r + Number(x.refundTotal || 0), 0);
+        return sum + Math.max(0, Number(s.grandTotal) - ret);
+      }, 0);
+
+    const todayRevenue = netRevenueOf(todaySales);
     const todayTxCount = todaySales.length;
 
-    const weekRevenue = weekSales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+    const weekRevenue = netRevenueOf(weekSales);
     const weekTxCount = weekSales.length;
 
-    const monthRevenue = monthSales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+    const monthRevenue = netRevenueOf(monthSales);
     const monthTxCount = monthSales.length;
 
-    const periodRevenue = periodSales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
-    const periodDiscounts = periodSales.reduce((sum, s) => sum + Number(s.discountAmount), 0);
-    const periodTxCount = periodSales.length;
-    const periodAvgTicket = periodTxCount > 0 ? periodRevenue / periodTxCount : 0;
-
-    // 2. COGS & Profit for selected period
+    let grossPeriodRevenue = 0;
+    let periodRefunds = 0;
     let periodCogs = 0;
     const medicineSalesMap = new Map<
       string,
@@ -415,6 +495,7 @@ export class ReportsService {
     let otherTotal = 0;
 
     for (const s of periodSales) {
+      grossPeriodRevenue += Number(s.grandTotal);
       for (const item of s.items) {
         const qty = Number(item.quantity);
         const costSnapshot = Number(item.unitCostSnapshot || 0);
@@ -435,20 +516,47 @@ export class ReportsService {
         medicineSalesMap.set(medId, existing);
       }
 
+      // Deduct refunds from period revenue and reverse returned COGS only when restocked
+      for (const ret of s.salesReturns) {
+        periodRefunds += Number(ret.refundTotal || 0);
+        for (const rItem of ret.returnItems) {
+          if (rItem.restockStatus !== 'RESTOCKED') continue;
+          const matchedItem =
+            s.items.find((it) => it.id.toString() === rItem.saleItemId.toString()) ||
+            s.items.find((it) => it.batchId.toString() === rItem.batchId.toString());
+          const costSnapshot = matchedItem ? Number(matchedItem.unitCostSnapshot || 0) : 0;
+          periodCogs = Math.max(0, periodCogs - Number(rItem.returnQuantity) * costSnapshot);
+        }
+      }
+
       // Payments breakdown
       for (const p of s.payments) {
-        const amt = Number(p.amount);
-        if (p.paymentMethod === 'CASH') cashTotal += amt;
-        else if (p.paymentMethod === 'CREDIT_CARD' || p.paymentMethod === 'DEBIT_CARD') cardTotal += amt;
-        else if (p.paymentMethod === 'LANKAPAY_QR') qrTotal += amt;
-        else otherTotal += amt;
+        let amt = Number(p.amount);
+        if (p.paymentMethod === 'CASH') {
+          const change = Number(s.changeAmount || 0);
+          if (amt > Number(s.grandTotal)) {
+            amt = Math.max(0, amt - change);
+          }
+          cashTotal += amt;
+        } else if (p.paymentMethod === 'CREDIT_CARD' || p.paymentMethod === 'DEBIT_CARD') {
+          cardTotal += amt;
+        } else if (p.paymentMethod === 'LANKAPAY_QR') {
+          qrTotal += amt;
+        } else {
+          otherTotal += amt;
+        }
       }
     }
+
+    const periodRevenue = Math.max(0, grossPeriodRevenue - periodRefunds);
+    const periodDiscounts = periodSales.reduce((sum, s) => sum + Number(s.discountAmount), 0);
+    const periodTxCount = periodSales.length;
+    const periodAvgTicket = periodTxCount > 0 ? periodRevenue / periodTxCount : 0;
 
     const grossProfit = periodRevenue - periodCogs;
     const grossMarginPercent = periodRevenue > 0 ? (grossProfit / periodRevenue) * 100 : 0;
 
-    // Operating expenses in period
+    // Operating expenses in period (EXCLUDE internal CASH_DROP transfers to vault)
     const expenses = await this.prisma.expense.findMany({
       where:
         periodStart || periodEnd
@@ -458,23 +566,28 @@ export class ReportsService {
                 ...(periodEnd ? { lte: periodEnd } : {})
               }
             }
-          : {}
+          : {},
+      include: { category: true }
     });
-    const totalOperatingExpenses = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
+    const operatingExpenses = expenses.filter((e) => e.category?.name !== 'CASH_DROP');
+    const totalOperatingExpenses = operatingExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
     const netProfit = grossProfit - totalOperatingExpenses;
     const netMarginPercent = periodRevenue > 0 ? (netProfit / periodRevenue) * 100 : 0;
 
-    // 3. Purchases Summary
+    // 3. Purchases Summary (Exclude DRAFT and CANCELLED purchases, and prevent PO double-counts)
     const purchases = await this.prisma.purchase.findMany({
-      where:
-        periodStart || periodEnd
+      where: {
+        status: { in: [PurchaseStatus.RECEIVED, PurchaseStatus.PARTIALLY_RECEIVED] },
+        purchaseNumber: { not: { startsWith: 'PO' } },
+        ...(periodStart || periodEnd
           ? {
               createdAt: {
                 ...(periodStart ? { gte: periodStart } : {}),
                 ...(periodEnd ? { lte: periodEnd } : {})
               }
             }
-          : {},
+          : {})
+      },
       include: {
         supplier: { select: { name: true } },
         items: true
@@ -543,16 +656,21 @@ export class ReportsService {
       const cost = Number(b.costPrice);
       const retail = Number(b.sellingPrice);
 
-      totalStockUnits += qoh;
-      totalValuationAtCost += qoh * cost;
-      totalValuationAtRetail += qoh * retail;
-      inStockMedicineIds.add(b.medicineId.toString());
-
-      // Expiry check
       const exp = new Date(b.expiryDate);
       const daysRemaining = Math.ceil((exp.getTime() - now.getTime()) / (1000 * 3600 * 24));
+      const isExpired = daysRemaining <= 0;
+      const isQuarantined = b.status === BatchStatus.QUARANTINED;
 
-      if (daysRemaining <= 0) {
+      // Only count valid, active, non-expired stock in saleable stock valuation
+      if (!isExpired && !isQuarantined) {
+        totalStockUnits += qoh;
+        totalValuationAtCost += qoh * cost;
+        totalValuationAtRetail += qoh * retail;
+        inStockMedicineIds.add(b.medicineId.toString());
+      }
+
+      // Expiry tracking
+      if (isExpired) {
         expiredTotalCost += qoh * cost;
         expiredBatches.push({
           id: b.id,
@@ -566,7 +684,7 @@ export class ReportsService {
           totalLostValue: qoh * cost,
           daysAgo: Math.abs(daysRemaining)
         });
-      } else if (daysRemaining <= 90) {
+      } else if (daysRemaining <= 90 && !isQuarantined) {
         nearExpiryBatches.push({
           id: b.id,
           batchNumber: b.batchNumber,
@@ -585,10 +703,15 @@ export class ReportsService {
     const totalMedicinesCount = allMedicines.length;
     const outOfStockCount = allMedicines.filter((m) => !inStockMedicineIds.has(m.id.toString())).length;
 
-    // Low stock calculation
+    // Low stock calculation: only consider active, non-expired stock!
     const lowStockMedicines = allMedicines
       .map((med) => {
-        const medBatches = activeBatches.filter((b) => b.medicineId.toString() === med.id.toString());
+        const medBatches = activeBatches.filter(
+          (b) =>
+            b.medicineId.toString() === med.id.toString() &&
+            b.status === BatchStatus.ACTIVE &&
+            new Date(b.expiryDate) > now
+        );
         const currentStock = medBatches.reduce((sum, b) => sum + Number(b.quantityOnHand), 0);
         const reorderLevel = Number(med.reorderLevel || 50);
         return {
@@ -637,20 +760,40 @@ export class ReportsService {
 
       const [daySales, dayPurchases] = await Promise.all([
         this.prisma.sale.findMany({
-          where: { status: 'COMPLETED', createdAt: { gte: dayStart, lte: dayEnd } },
-          include: { items: true }
+          where: { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'] }, createdAt: { gte: dayStart, lte: dayEnd } },
+          include: { items: true, salesReturns: { include: { returnItems: true } } }
         }),
         this.prisma.purchase.findMany({
-          where: { createdAt: { gte: dayStart, lte: dayEnd } },
+          where: {
+            status: { in: [PurchaseStatus.RECEIVED, PurchaseStatus.PARTIALLY_RECEIVED] },
+            purchaseNumber: { not: { startsWith: 'PO' } },
+            createdAt: { gte: dayStart, lte: dayEnd }
+          },
           select: { totalAmount: true }
         })
       ]);
 
-      const salesTotal = daySales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+      const salesGross = daySales.reduce((sum, s) => sum + Number(s.grandTotal), 0);
+      const salesRefunds = daySales.reduce(
+        (sum, s) => sum + s.salesReturns.reduce((rSum: number, r: any) => rSum + Number(r.refundTotal || 0), 0),
+        0
+      );
+      const salesTotal = Math.max(0, salesGross - salesRefunds);
+
       let cogsTotal = 0;
       for (const s of daySales) {
         for (const item of s.items) {
           cogsTotal += Number(item.quantity) * Number(item.unitCostSnapshot || 0);
+        }
+        for (const ret of s.salesReturns) {
+          for (const rItem of ret.returnItems || []) {
+            if (rItem.restockStatus !== 'RESTOCKED') continue;
+            const matchedItem =
+              s.items.find((it) => it.id.toString() === rItem.saleItemId.toString()) ||
+              s.items.find((it) => it.batchId.toString() === rItem.batchId.toString());
+            const costSnapshot = matchedItem ? Number(matchedItem.unitCostSnapshot || 0) : 0;
+            cogsTotal = Math.max(0, cogsTotal - Number(rItem.returnQuantity) * costSnapshot);
+          }
         }
       }
       const purchasesTotal = dayPurchases.reduce((sum, p) => sum + Number(p.totalAmount), 0);
@@ -743,12 +886,9 @@ export class ReportsService {
   }
 
   async getSalesReturnsReport(dateFrom?: string, dateTo?: string) {
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
     const where: any = {};
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
-    }
+    if (dateRange) where.createdAt = dateRange;
 
     const returns = await this.prisma.salesReturn.findMany({
       where,
@@ -806,12 +946,9 @@ export class ReportsService {
   }
 
   async getPurchaseReturnsReport(dateFrom?: string, dateTo?: string) {
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
     const where: any = {};
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
-    }
+    if (dateRange) where.createdAt = dateRange;
 
     const returns = await this.prisma.purchaseReturn.findMany({
       where,
@@ -847,7 +984,7 @@ export class ReportsService {
     const customers = await this.prisma.customer.findMany({
       include: {
         sales: {
-          where: { status: 'COMPLETED' },
+          where: { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED'] } },
           select: { grandTotal: true, createdAt: true }
         },
         patients: { select: { id: true } }
@@ -899,6 +1036,10 @@ export class ReportsService {
     const suppliers = await this.prisma.supplier.findMany({
       include: {
         purchases: {
+          where: {
+            status: { in: [PurchaseStatus.RECEIVED, PurchaseStatus.PARTIALLY_RECEIVED] },
+            purchaseNumber: { not: { startsWith: 'PO' } }
+          },
           select: { totalAmount: true, amountPaid: true, createdAt: true }
         }
       },
@@ -941,33 +1082,51 @@ export class ReportsService {
   }
 
   async getCashFlowReport(dateFrom?: string, dateTo?: string) {
-    const dateFilter: any = {};
-    if (dateFrom) dateFilter.gte = new Date(dateFrom);
-    if (dateTo) dateFilter.lte = new Date(dateTo);
+    const dateFilter = this.parseDateRange(dateFrom, dateTo);
 
     const [cashSales, cashExpenses, cashReturns] = await Promise.all([
       this.prisma.payment.findMany({
         where: {
           paymentMethod: 'CASH',
           status: 'SUCCESS',
-          ...(dateFrom || dateTo ? { createdAt: dateFilter } : {})
+          sale: {
+            status: { not: 'VOIDED' }
+          },
+          ...(dateFilter ? { createdAt: dateFilter } : {})
         },
-        select: { amount: true }
+        select: {
+          amount: true,
+          sale: {
+            select: { grandTotal: true, changeAmount: true }
+          }
+        }
       }),
       this.prisma.expense.findMany({
-        where: dateFrom || dateTo ? { expenseDate: dateFilter } : {},
+        where: {
+          category: { name: { not: 'CASH_DROP' } },
+          ...(dateFilter ? { expenseDate: dateFilter } : {})
+        },
         select: { amount: true }
       }),
       this.prisma.salesReturn.findMany({
         where: {
           refundMethod: 'CASH',
-          ...(dateFrom || dateTo ? { createdAt: dateFilter } : {})
+          sale: {
+            status: { not: 'VOIDED' }
+          },
+          ...(dateFilter ? { createdAt: dateFilter } : {})
         },
         select: { refundTotal: true }
       })
     ]);
 
-    const cashInflows = cashSales.reduce((sum, p) => sum + Number(p.amount), 0);
+    const cashInflows = cashSales.reduce((sum, p) => {
+      const amt = Number(p.amount);
+      const change = Number(p.sale?.changeAmount || 0);
+      const grandTotal = Number(p.sale?.grandTotal || 0);
+      const net = amt > grandTotal ? Math.max(0, amt - change) : amt;
+      return sum + net;
+    }, 0);
     const expensesOutflow = cashExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
     const refundsOutflow = cashReturns.reduce((sum, r) => sum + Number(r.refundTotal), 0);
     const totalOutflows = expensesOutflow + refundsOutflow;
@@ -986,12 +1145,9 @@ export class ReportsService {
   }
 
   async getPaymentMethodsReport(dateFrom?: string, dateTo?: string) {
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
     const where: any = { status: 'SUCCESS' };
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
-    }
+    if (dateRange) where.createdAt = dateRange;
 
     const payments = await this.prisma.payment.findMany({
       where,
@@ -1031,12 +1187,9 @@ export class ReportsService {
   }
 
   async getStaffPerformanceReport(dateFrom?: string, dateTo?: string) {
-    const where: any = { status: 'COMPLETED' };
-    if (dateFrom || dateTo) {
-      where.createdAt = {};
-      if (dateFrom) where.createdAt.gte = new Date(dateFrom);
-      if (dateTo) where.createdAt.lte = new Date(dateTo);
-    }
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
+    const where: any = { status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED'] } };
+    if (dateRange) where.createdAt = dateRange;
 
     const sales = await this.prisma.sale.findMany({
       where,
@@ -1094,27 +1247,22 @@ export class ReportsService {
   }
 
   async getMedicineMovementReport(dateFrom?: string, dateTo?: string) {
+    const dateRange = this.parseDateRange(dateFrom, dateTo);
+
     const [allMedicines, batches, periodSales] = await Promise.all([
       this.prisma.medicine.findMany({
         where: { isActive: true, deletedAt: null },
         include: { category: { select: { name: true } } }
       }),
       this.prisma.medicineBatch.findMany({
-        where: { quantityOnHand: { gt: 0 } },
-        select: { medicineId: true, quantityOnHand: true, costPrice: true, sellingPrice: true }
+        where: { quantityOnHand: { gt: 0 }, status: { in: [BatchStatus.ACTIVE, BatchStatus.NEAR_EXPIRY] } },
+        select: { medicineId: true, quantityOnHand: true, costPrice: true, sellingPrice: true, expiryDate: true }
       }),
       this.prisma.saleItem.findMany({
         where: {
           sale: {
-            status: 'COMPLETED',
-            ...(dateFrom || dateTo
-              ? {
-                  createdAt: {
-                    ...(dateFrom ? { gte: new Date(dateFrom) } : {}),
-                    ...(dateTo ? { lte: new Date(dateTo) } : {})
-                  }
-                }
-              : {})
+            status: { in: ['COMPLETED', 'PARTIALLY_REFUNDED'] },
+            ...(dateRange ? { createdAt: dateRange } : {})
           }
         },
         select: { medicineId: true, quantity: true, lineTotal: true }

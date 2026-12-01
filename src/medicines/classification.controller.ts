@@ -11,6 +11,19 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { ClassificationService } from './classification.service';
+import {
+  CreateCategoryDto,
+  UpdateCategoryDto,
+  CreateSubcategoryDto,
+  UpdateSubcategoryDto,
+  CreateDosageFormDto,
+  UpdateDosageFormDto,
+  CreateSellingUnitDto,
+  UpdateSellingUnitDto,
+  CreatePurchaseUnitDto,
+  UpdatePurchaseUnitDto,
+  SavePackagingDto
+} from './dto/classification.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -52,8 +65,8 @@ export class ClassificationController {
   @Post('categories')
   @RequirePermissions('medicines.create')
   async createCategory(
-    @Body() body: { name: string; code?: string; description?: string; imageUrl?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: CreateCategoryDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.createCategory(body, userId);
   }
@@ -62,8 +75,8 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async updateCategory(
     @Param('id') id: string,
-    @Body() body: { name?: string; description?: string; imageUrl?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: UpdateCategoryDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.updateCategory(id, body, userId);
   }
@@ -72,7 +85,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async toggleCategoryActive(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.toggleCategoryActive(id, userId);
   }
@@ -81,7 +94,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.delete')
   async deleteCategory(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.deleteCategory(id, userId);
   }
@@ -103,8 +116,8 @@ export class ClassificationController {
   @Post('subcategories')
   @RequirePermissions('medicines.create')
   async createSubcategory(
-    @Body() body: { categoryId: string; name: string; code?: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: CreateSubcategoryDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.createSubcategory(body, userId);
   }
@@ -113,8 +126,8 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async updateSubcategory(
     @Param('id') id: string,
-    @Body() body: { name?: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: UpdateSubcategoryDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.updateSubcategory(id, body, userId);
   }
@@ -123,7 +136,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async toggleSubcategoryActive(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.toggleSubcategoryActive(id, userId);
   }
@@ -132,7 +145,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.delete')
   async deleteSubcategory(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.deleteSubcategory(id, userId);
   }
@@ -154,8 +167,8 @@ export class ClassificationController {
   @Post('dosage-forms')
   @RequirePermissions('medicines.create')
   async createDosageForm(
-    @Body() body: { name: string; categoryGroup: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: CreateDosageFormDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.createDosageForm(body, userId);
   }
@@ -164,8 +177,8 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async updateDosageForm(
     @Param('id') id: string,
-    @Body() body: { name?: string; categoryGroup?: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: UpdateDosageFormDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.updateDosageForm(id, body, userId);
   }
@@ -174,7 +187,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async toggleDosageFormActive(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.toggleDosageFormActive(id, userId);
   }
@@ -183,7 +196,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.delete')
   async deleteDosageForm(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.deleteDosageForm(id, userId);
   }
@@ -205,15 +218,8 @@ export class ClassificationController {
   @Post('units/selling')
   @RequirePermissions('medicines.create')
   async createSellingUnit(
-    @Body() body: {
-      name: string;
-      abbreviation: string;
-      unitType?: string;
-      allowDecimals?: boolean;
-      description?: string;
-      isActive?: boolean;
-    },
-    @CurrentUser('id') userId?: string
+    @Body() body: CreateSellingUnitDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.createSellingUnit(body, userId);
   }
@@ -222,15 +228,8 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async updateSellingUnit(
     @Param('id') id: string,
-    @Body() body: {
-      name?: string;
-      abbreviation?: string;
-      unitType?: string;
-      allowDecimals?: boolean;
-      description?: string;
-      isActive?: boolean;
-    },
-    @CurrentUser('id') userId?: string
+    @Body() body: UpdateSellingUnitDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.updateSellingUnit(id, body, userId);
   }
@@ -239,7 +238,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async toggleSellingUnitActive(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.toggleSellingUnitActive(id, userId);
   }
@@ -248,7 +247,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.delete')
   async deleteSellingUnit(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.deleteSellingUnit(id, userId);
   }
@@ -269,8 +268,8 @@ export class ClassificationController {
   @Post('units/purchase')
   @RequirePermissions('medicines.create')
   async createPurchaseUnit(
-    @Body() body: { name: string; abbreviation: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: CreatePurchaseUnitDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.createPurchaseUnit(body, userId);
   }
@@ -279,8 +278,8 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async updatePurchaseUnit(
     @Param('id') id: string,
-    @Body() body: { name?: string; abbreviation?: string; description?: string; isActive?: boolean },
-    @CurrentUser('id') userId?: string
+    @Body() body: UpdatePurchaseUnitDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.updatePurchaseUnit(id, body, userId);
   }
@@ -289,7 +288,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async togglePurchaseUnitActive(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.togglePurchaseUnitActive(id, userId);
   }
@@ -298,7 +297,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.delete')
   async deletePurchaseUnit(
     @Param('id') id: string,
-    @CurrentUser('id') userId?: string
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.classificationService.deletePurchaseUnit(id, userId);
   }
@@ -316,15 +315,7 @@ export class ClassificationController {
   @RequirePermissions('medicines.edit')
   async saveMedicinePackaging(
     @Param('medicineId') medicineId: string,
-    @Body() body: {
-      purchaseUnitName: string;
-      packSize: string;
-      conversionFactor: number;
-      baseUnitName: string;
-      sellingUnitName?: string;
-      isDefault?: boolean;
-      notes?: string;
-    }
+    @Body() body: SavePackagingDto
   ) {
     return await this.classificationService.saveMedicinePackaging(medicineId, body);
   }

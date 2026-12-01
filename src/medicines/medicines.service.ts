@@ -8,6 +8,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { CreateMedicineDto } from './dto/create-medicine.dto';
 import { BatchStatus, DosageForm, MovementType, Prisma } from '@prisma/client';
+import { parseBigInt, parseValidDate, normalizePagination } from '../common/utils/parse-id.util';
 
 /**
  * Normalize any input string or master dosage form name into a valid Prisma DosageForm enum
@@ -42,6 +43,19 @@ export class MedicinesService {
     private readonly auditLogsService: AuditLogsService
   ) {}
 
+  private async resolveMovementUserId(userId?: string): Promise<bigint> {
+    if (userId) return parseBigInt(userId, 'User ID');
+    const activeUser = await this.prisma.user.findFirst({
+      where: { isActive: true },
+      select: { id: true },
+      orderBy: { id: 'asc' }
+    });
+    if (!activeUser) {
+      throw new Error('Cannot record stock movement: No active user available in system');
+    }
+    return activeUser.id;
+  }
+
   /**
    * Automatically generate a unique, clean Medicine Code (SKU)
    * Format: MED-YYYYMM-XXXX
@@ -72,8 +86,8 @@ export class MedicinesService {
   }
 
   async findAll(
-    page = 1,
-    limit = 20,
+    rawPage = 1,
+    rawLimit = 20,
     search?: string,
     categoryId?: string,
     brandName?: string,
@@ -86,7 +100,7 @@ export class MedicinesService {
     dosageForm?: string,
     prescriptionType?: string
   ) {
-    const skip = (page - 1) * limit;
+    const { page, limit, skip } = normalizePagination(rawPage, rawLimit, 20, 1000);
     const where: Prisma.MedicineWhereInput = { deletedAt: null };
 
     if (isActive !== undefined && isActive !== '') {
@@ -106,7 +120,7 @@ export class MedicinesService {
     }
 
     if (categoryId) {
-      where.categoryId = BigInt(categoryId);
+      where.categoryId = parseBigInt(categoryId, 'Category ID');
     }
 
     if (brandName) {
@@ -114,7 +128,7 @@ export class MedicinesService {
     }
 
     if (manufacturerId) {
-      where.manufacturerId = BigInt(manufacturerId);
+      where.manufacturerId = parseBigInt(manufacturerId, 'Manufacturer ID');
     }
 
     if (dosageForm) {
@@ -134,131 +148,174 @@ export class MedicinesService {
     const thirtyDaysFromNow = new Date();
     thirtyDaysFromNow.setDate(now.getDate() + 30);
 
-    const [rawItems, total] = await Promise.all([
-      this.prisma.medicine.findMany({
-        where,
-        skip,
-        take: limit,
-        include: {
-          category: true,
-          subCategoryRef: true,
-          dosageFormRef: true,
-          packaging: true,
-          manufacturer: true,
-          generic: true,
-          supplier: {
-            select: { id: true, name: true, code: true, phone: true }
-          },
-          units: true,
-          batches: {
-            select: {
-              id: true,
-              batchNumber: true,
-              expiryDate: true,
-              mfgDate: true,
-              costPrice: true,
-              sellingPrice: true,
-              quantityOnHand: true,
-              status: true,
-              rackLocation: true
-            },
-            orderBy: { expiryDate: 'asc' } // FEFO order
-          }
+    const allowedSortFields: Record<string, string> = {
+      name: 'name',
+      brandName: 'brandName',
+      skuCode: 'skuCode',
+      sellingPrice: 'sellingPrice',
+      purchasePrice: 'purchasePrice',
+      reorderLevel: 'reorderLevel',
+      createdAt: 'createdAt',
+      updatedAt: 'updatedAt'
+    };
+    const validSortBy = allowedSortFields[sortBy] || 'brandName';
+    const validSortOrder: 'asc' | 'desc' = sortOrder === 'desc' ? 'desc' : 'asc';
+
+    const hasStatusFilter = Boolean(stockStatus || expiryStatus);
+
+    const includeOptions = {
+      category: true,
+      subCategoryRef: true,
+      dosageFormRef: true,
+      packaging: true,
+      manufacturer: true,
+      generic: true,
+      supplier: {
+        select: { id: true, name: true, code: true, phone: true }
+      },
+      units: true,
+      batches: {
+        select: {
+          id: true,
+          batchNumber: true,
+          expiryDate: true,
+          mfgDate: true,
+          costPrice: true,
+          sellingPrice: true,
+          quantityOnHand: true,
+          status: true,
+          rackLocation: true
         },
-        orderBy: { [sortBy]: sortOrder }
-      }),
-      this.prisma.medicine.count({ where })
-    ]);
+        orderBy: { expiryDate: 'asc' } as const
+      }
+    };
 
-    // Enhance records with calculated inventory metrics
-    const enhancedItems = rawItems.map((med) => {
-      const activeBatches = med.batches.filter((b) => b.status === BatchStatus.ACTIVE);
-      const validBatches = activeBatches.filter((b) => new Date(b.expiryDate) > now);
+    let items: any[] = [];
+    let totalCount = 0;
 
-      const availableStock = validBatches.reduce(
-        (sum, b) => sum + Number(b.quantityOnHand),
-        0
-      );
-      const totalStock = med.batches.reduce(
-        (sum, b) => sum + Number(b.quantityOnHand),
-        0
-      );
+    if (hasStatusFilter) {
+      const allCandidates = await this.prisma.medicine.findMany({
+        where,
+        include: includeOptions,
+        orderBy: { [validSortBy]: validSortOrder }
+      });
 
-      // Nearest active expiry date
-      const nearestExpiry = validBatches.length > 0 ? validBatches[0].expiryDate : null;
+      const enhanced = allCandidates.map((med) => this.enhanceMedicine(med, now, thirtyDaysFromNow));
 
-      // Has expired lots?
-      const hasExpired = med.batches.some(
-        (b) => b.status === BatchStatus.EXPIRED || new Date(b.expiryDate) <= now
-      );
-      // Has lots expiring within 30 days?
-      const hasNearExpiry = validBatches.some(
-        (b) => new Date(b.expiryDate) <= thirtyDaysFromNow
-      );
-
-      let calculatedStockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK' = 'IN_STOCK';
-      if (availableStock <= 0) {
-        calculatedStockStatus = 'OUT_OF_STOCK';
-      } else if (availableStock <= Number(med.reorderLevel)) {
-        calculatedStockStatus = 'LOW_STOCK';
+      let filtered = enhanced;
+      if (stockStatus) {
+        filtered = filtered.filter((m) => m.stockStatus === stockStatus);
+      }
+      if (expiryStatus) {
+        filtered = filtered.filter((m) => m.expiryStatus === expiryStatus);
       }
 
-      let calculatedExpiryStatus: 'VALID' | 'NEAR_EXPIRY' | 'EXPIRED' = 'VALID';
-      if (hasExpired) {
-        calculatedExpiryStatus = 'EXPIRED';
-      } else if (hasNearExpiry) {
-        calculatedExpiryStatus = 'NEAR_EXPIRY';
-      }
+      totalCount = filtered.length;
+      items = filtered.slice(skip, skip + limit);
+    } else {
+      const [rawItems, count] = await Promise.all([
+        this.prisma.medicine.findMany({
+          where,
+          skip,
+          take: limit,
+          include: includeOptions,
+          orderBy: { [validSortBy]: validSortOrder }
+        }),
+        this.prisma.medicine.count({ where })
+      ]);
 
-      // Default or latest price snapshots
-      const latestBatch = med.batches[med.batches.length - 1];
-      const purchasePrice = med.purchasePrice
-        ? Number(med.purchasePrice)
-        : latestBatch
-        ? Number(latestBatch.costPrice)
-        : 0;
-      const sellingPrice = med.sellingPrice
-        ? Number(med.sellingPrice)
-        : latestBatch
-        ? Number(latestBatch.sellingPrice)
-        : 0;
-
-      const profitAmount = Math.max(0, sellingPrice - purchasePrice);
-      const profitMargin =
-        sellingPrice > 0 ? ((profitAmount / sellingPrice) * 100).toFixed(2) : '0.00';
-
-      return {
-        ...med,
-        availableStock,
-        totalStock,
-        nearestExpiryDate: nearestExpiry,
-        stockStatus: calculatedStockStatus,
-        expiryStatus: calculatedExpiryStatus,
-        effectivePurchasePrice: purchasePrice,
-        effectiveSellingPrice: sellingPrice,
-        profitAmount,
-        profitMargin: parseFloat(profitMargin),
-        batchesCount: med.batches.length
-      };
-    });
-
-    // Client-side filtering on computed statuses if requested
-    let filteredItems = enhancedItems;
-    if (stockStatus) {
-      filteredItems = filteredItems.filter((m) => m.stockStatus === stockStatus);
-    }
-    if (expiryStatus) {
-      filteredItems = filteredItems.filter((m) => m.expiryStatus === expiryStatus);
+      items = rawItems.map((med) => this.enhanceMedicine(med, now, thirtyDaysFromNow));
+      totalCount = count;
     }
 
     return {
-      items: filteredItems,
+      items,
       pagination: {
         page,
         limit,
-        total,
-        totalPages: Math.ceil(total / limit)
+        total: totalCount,
+        totalPages: Math.ceil(totalCount / limit)
       }
+    };
+  }
+
+  private enhanceMedicine(med: any, now: Date, thirtyDaysFromNow: Date) {
+    const activeBatches = med.batches.filter((b: any) => b.status === BatchStatus.ACTIVE);
+    const validBatches = activeBatches.filter((b: any) => new Date(b.expiryDate) > now);
+
+    const availableStock = validBatches.reduce(
+      (sum: number, b: any) => sum + Number(b.quantityOnHand),
+      0
+    );
+    const totalStock = med.batches.reduce(
+      (sum: number, b: any) => sum + Number(b.quantityOnHand),
+      0
+    );
+
+    // Nearest active expiry date
+    const nearestExpiry = validBatches.length > 0 ? validBatches[0].expiryDate : null;
+
+    // Has expired lots?
+    const hasExpired = med.batches.some(
+      (b: any) => b.status === BatchStatus.EXPIRED || new Date(b.expiryDate) <= now
+    );
+    // Has lots expiring within 30 days?
+    const hasNearExpiry = validBatches.some(
+      (b: any) => new Date(b.expiryDate) <= thirtyDaysFromNow
+    );
+
+    let calculatedStockStatus: 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK' = 'IN_STOCK';
+    if (availableStock <= 0) {
+      calculatedStockStatus = 'OUT_OF_STOCK';
+    } else if (availableStock <= Number(med.reorderLevel)) {
+      calculatedStockStatus = 'LOW_STOCK';
+    }
+
+    let calculatedExpiryStatus: 'VALID' | 'NEAR_EXPIRY' | 'EXPIRED' = 'VALID';
+    if (hasExpired) {
+      calculatedExpiryStatus = 'EXPIRED';
+    } else if (hasNearExpiry) {
+      calculatedExpiryStatus = 'NEAR_EXPIRY';
+    }
+
+    // Default or latest price snapshots
+    const batchesWithCost = med.batches.filter((b: any) => Number(b.costPrice) > 0);
+    const latestBatchWithCost = batchesWithCost.length > 0 ? batchesWithCost[batchesWithCost.length - 1] : null;
+    const fallbackBatch = med.batches[med.batches.length - 1];
+
+    const purchasePrice = (med.purchasePrice && Number(med.purchasePrice) > 0)
+      ? Number(med.purchasePrice)
+      : latestBatchWithCost
+      ? Number(latestBatchWithCost.costPrice)
+      : fallbackBatch
+      ? Number(fallbackBatch.costPrice)
+      : 0;
+
+    const sellingPrice = (med.sellingPrice && Number(med.sellingPrice) > 0)
+      ? Number(med.sellingPrice)
+      : fallbackBatch
+      ? Number(fallbackBatch.sellingPrice)
+      : 0;
+
+    const profitAmount = Math.max(0, sellingPrice - purchasePrice);
+    const profitMargin =
+      sellingPrice > 0 ? ((profitAmount / sellingPrice) * 100).toFixed(2) : '0.00';
+
+    return {
+      ...med,
+      costPrice: purchasePrice, // Explicit canonical Cost Price
+      purchasePrice: purchasePrice > 0 ? purchasePrice : (med.purchasePrice ? Number(med.purchasePrice) : null),
+      sellingPrice: sellingPrice > 0 ? sellingPrice : (med.sellingPrice ? Number(med.sellingPrice) : null),
+      availableStock,
+      totalStock,
+      nearestExpiryDate: nearestExpiry,
+      stockStatus: calculatedStockStatus,
+      expiryStatus: calculatedExpiryStatus,
+      effectivePurchasePrice: purchasePrice,
+      effectiveSellingPrice: sellingPrice,
+      profitAmount,
+      profitMargin: parseFloat(profitMargin),
+      batchesCount: med.batches.length
     };
   }
 
@@ -323,7 +380,7 @@ export class MedicinesService {
 
   async findOne(id: string) {
     const medicine = await this.prisma.medicine.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Medicine ID') },
       include: {
         category: true,
         subCategoryRef: true,
@@ -359,13 +416,34 @@ export class MedicinesService {
     const availableStock = validBatches.reduce((sum, b) => sum + Number(b.quantityOnHand), 0);
     const totalStock = medicine.batches.reduce((sum, b) => sum + Number(b.quantityOnHand), 0);
 
-    const cost = medicine.purchasePrice ? Number(medicine.purchasePrice) : 0;
-    const sell = medicine.sellingPrice ? Number(medicine.sellingPrice) : 0;
+    const batchesWithCost = medicine.batches.filter((b) => Number(b.costPrice) > 0);
+    const latestBatchWithCost = batchesWithCost.length > 0 ? batchesWithCost[batchesWithCost.length - 1] : null;
+    const fallbackBatch = medicine.batches[medicine.batches.length - 1];
+
+    const cost = (medicine.purchasePrice && Number(medicine.purchasePrice) > 0)
+      ? Number(medicine.purchasePrice)
+      : latestBatchWithCost
+      ? Number(latestBatchWithCost.costPrice)
+      : fallbackBatch
+      ? Number(fallbackBatch.costPrice)
+      : 0;
+
+    const sell = (medicine.sellingPrice && Number(medicine.sellingPrice) > 0)
+      ? Number(medicine.sellingPrice)
+      : fallbackBatch
+      ? Number(fallbackBatch.sellingPrice)
+      : 0;
+
     const profitAmount = Math.max(0, sell - cost);
     const profitMargin = sell > 0 ? ((profitAmount / sell) * 100).toFixed(2) : '0.00';
 
     return {
       ...medicine,
+      costPrice: cost,
+      purchasePrice: cost > 0 ? cost : (medicine.purchasePrice ? Number(medicine.purchasePrice) : null),
+      sellingPrice: sell > 0 ? sell : (medicine.sellingPrice ? Number(medicine.sellingPrice) : null),
+      effectivePurchasePrice: cost,
+      effectiveSellingPrice: sell,
       availableStock,
       totalStock,
       profitAmount,
@@ -425,13 +503,13 @@ export class MedicinesService {
       // Create master medicine record
       const medicine = await tx.medicine.create({
         data: {
-          categoryId: BigInt(dto.categoryId),
+          categoryId: parseBigInt(dto.categoryId, 'Category ID'),
           subCategory: dto.subCategory || null,
-          subCategoryId: dto.subCategoryId ? BigInt(dto.subCategoryId) : null,
-          dosageFormId: dto.dosageFormId ? BigInt(dto.dosageFormId) : null,
-          manufacturerId: dto.manufacturerId ? BigInt(dto.manufacturerId) : null,
-          genericId: dto.genericId ? BigInt(dto.genericId) : null,
-          supplierId: dto.supplierId ? BigInt(dto.supplierId) : null,
+          subCategoryId: dto.subCategoryId ? parseBigInt(dto.subCategoryId, 'Sub-Category ID') : null,
+          dosageFormId: dto.dosageFormId ? parseBigInt(dto.dosageFormId, 'Dosage Form ID') : null,
+          manufacturerId: dto.manufacturerId ? parseBigInt(dto.manufacturerId, 'Manufacturer ID') : null,
+          genericId: dto.genericId ? parseBigInt(dto.genericId, 'Generic ID') : null,
+          supplierId: dto.supplierId ? parseBigInt(dto.supplierId, 'Supplier ID') : null,
           name: dto.name.trim(),
           brandName: dto.brandName.trim(),
           skuCode,
@@ -501,7 +579,7 @@ export class MedicinesService {
           throw new BadRequestException('Expiry date is mandatory when initializing stock batch.');
         }
 
-        const expDate = new Date(dto.expiryDate);
+        const expDate = parseValidDate(dto.expiryDate, 'Expiry Date');
         const now = new Date();
         const thirtyDays = new Date();
         thirtyDays.setDate(now.getDate() + 30);
@@ -520,7 +598,7 @@ export class MedicinesService {
           data: {
             medicineId: medicine.id,
             batchNumber: dto.initialBatchNumber.trim(),
-            mfgDate: dto.mfgDate ? new Date(dto.mfgDate) : null,
+            mfgDate: dto.mfgDate ? parseValidDate(dto.mfgDate, 'Manufacturing date') : null,
             expiryDate: expDate,
             costPrice: new Prisma.Decimal(cost),
             sellingPrice: new Prisma.Decimal(sell),
@@ -531,6 +609,7 @@ export class MedicinesService {
         });
 
         // Immutable stock movement ledger entry
+        const movementUserId = await this.resolveMovementUserId(userId);
         await tx.stockMovement.create({
           data: {
             batchId: batch.id,
@@ -539,7 +618,7 @@ export class MedicinesService {
             balanceAfter: new Prisma.Decimal(dto.initialStockQuantity),
             referenceType: 'INITIAL_STOCK',
             referenceId: medicine.id,
-            userId: userId ? BigInt(userId) : BigInt(1),
+            userId: movementUserId,
             note: `Initial opening inventory stock batch ${dto.initialBatchNumber}`
           }
         });
@@ -587,14 +666,14 @@ export class MedicinesService {
     const updated = await this.prisma.medicine.update({
       where: { id: med.id },
       data: {
-        ...(dto.categoryId ? { categoryId: BigInt(dto.categoryId) } : {}),
+        ...(dto.categoryId ? { categoryId: parseBigInt(dto.categoryId, 'Category ID') } : {}),
         ...(dto.subCategory !== undefined ? { subCategory: dto.subCategory || null } : {}),
-        ...(dto.subCategoryId !== undefined ? { subCategoryId: dto.subCategoryId ? BigInt(dto.subCategoryId) : null } : {}),
-        ...(dto.dosageFormId !== undefined ? { dosageFormId: dto.dosageFormId ? BigInt(dto.dosageFormId) : null } : {}),
+        ...(dto.subCategoryId !== undefined ? { subCategoryId: dto.subCategoryId ? parseBigInt(dto.subCategoryId, 'Sub-Category ID') : null } : {}),
+        ...(dto.dosageFormId !== undefined ? { dosageFormId: dto.dosageFormId ? parseBigInt(dto.dosageFormId, 'Dosage Form ID') : null } : {}),
         ...(dto.purchaseUnit !== undefined ? { purchaseUnit: dto.purchaseUnit || null } : {}),
-        ...(dto.manufacturerId !== undefined ? { manufacturerId: dto.manufacturerId ? BigInt(dto.manufacturerId) : null } : {}),
-        ...(dto.genericId !== undefined ? { genericId: dto.genericId ? BigInt(dto.genericId) : null } : {}),
-        ...(dto.supplierId !== undefined ? { supplierId: dto.supplierId ? BigInt(dto.supplierId) : null } : {}),
+        ...(dto.manufacturerId !== undefined ? { manufacturerId: dto.manufacturerId ? parseBigInt(dto.manufacturerId, 'Manufacturer ID') : null } : {}),
+        ...(dto.genericId !== undefined ? { genericId: dto.genericId ? parseBigInt(dto.genericId, 'Generic ID') : null } : {}),
+        ...(dto.supplierId !== undefined ? { supplierId: dto.supplierId ? parseBigInt(dto.supplierId, 'Supplier ID') : null } : {}),
         ...(dto.name ? { name: dto.name.trim() } : {}),
         ...(dto.brandName ? { brandName: dto.brandName.trim() } : {}),
         ...(dto.barcode !== undefined ? { barcode: dto.barcode ? dto.barcode.trim() : null } : {}),
@@ -607,14 +686,14 @@ export class MedicinesService {
         ...(dto.storageCondition !== undefined ? { storageCondition: dto.storageCondition || null } : {}),
         ...(dto.prescriptionRequired !== undefined ? { prescriptionRequired: dto.prescriptionRequired } : {}),
         ...(dto.isNarcotic !== undefined ? { isNarcotic: dto.isNarcotic } : {}),
-        ...(dto.reorderLevel !== undefined ? { reorderLevel: new Prisma.Decimal(dto.reorderLevel) } : {}),
-        ...(dto.maxStockLevel !== undefined ? { maxStockLevel: dto.maxStockLevel ? new Prisma.Decimal(dto.maxStockLevel) : null } : {}),
+        ...(dto.reorderLevel !== undefined ? { reorderLevel: dto.reorderLevel !== null ? new Prisma.Decimal(dto.reorderLevel) : new Prisma.Decimal(0) } : {}),
+        ...(dto.maxStockLevel !== undefined ? { maxStockLevel: dto.maxStockLevel !== null ? new Prisma.Decimal(dto.maxStockLevel) : null } : {}),
         ...(dto.rackLocation !== undefined ? { rackLocation: dto.rackLocation || null } : {}),
         ...(dto.warehouseLocation !== undefined ? { warehouseLocation: dto.warehouseLocation || null } : {}),
-        ...(dto.purchasePrice !== undefined ? { purchasePrice: dto.purchasePrice ? new Prisma.Decimal(dto.purchasePrice) : null } : {}),
-        ...(dto.sellingPrice !== undefined ? { sellingPrice: dto.sellingPrice ? new Prisma.Decimal(dto.sellingPrice) : null } : {}),
-        ...(dto.wholesalePrice !== undefined ? { wholesalePrice: dto.wholesalePrice ? new Prisma.Decimal(dto.wholesalePrice) : null } : {}),
-        ...(dto.mrp !== undefined ? { mrp: dto.mrp ? new Prisma.Decimal(dto.mrp) : null } : {}),
+        ...(dto.purchasePrice !== undefined ? { purchasePrice: dto.purchasePrice !== null ? new Prisma.Decimal(dto.purchasePrice) : null } : {}),
+        ...(dto.sellingPrice !== undefined ? { sellingPrice: dto.sellingPrice !== null ? new Prisma.Decimal(dto.sellingPrice) : null } : {}),
+        ...(dto.wholesalePrice !== undefined ? { wholesalePrice: dto.wholesalePrice !== null ? new Prisma.Decimal(dto.wholesalePrice) : null } : {}),
+        ...(dto.mrp !== undefined ? { mrp: dto.mrp !== null ? new Prisma.Decimal(dto.mrp) : null } : {}),
         ...(dto.discountPercentage !== undefined ? { discountPercentage: new Prisma.Decimal(dto.discountPercentage) } : {}),
         ...(dto.taxPercentage !== undefined ? { taxPercentage: new Prisma.Decimal(dto.taxPercentage) } : {}),
         ...(dto.imageUrl !== undefined ? { imageUrl: dto.imageUrl || null } : {}),
@@ -687,9 +766,9 @@ export class MedicinesService {
   }
 
   async getBatches(medicineId: string) {
-    await this.findOne(medicineId);
+    const med = await this.findOne(medicineId);
     return await this.prisma.medicineBatch.findMany({
-      where: { medicineId: BigInt(medicineId) },
+      where: { medicineId: med.id },
       orderBy: { expiryDate: 'asc' },
       include: {
         stockMovements: {
@@ -789,8 +868,12 @@ export class MedicinesService {
   }
 
   async updateManufacturer(id: string, data: Partial<{ name: string; country?: string; contactPhone?: string; isActive?: boolean }>) {
+    const mfgId = parseBigInt(id, 'Manufacturer ID');
+    const existing = await this.prisma.manufacturer.findUnique({ where: { id: mfgId } });
+    if (!existing) throw new NotFoundException(`Manufacturer ${id} not found`);
+
     return await this.prisma.manufacturer.update({
-      where: { id: BigInt(id) },
+      where: { id: mfgId },
       data: {
         ...(data.name ? { name: data.name.trim() } : {}),
         ...(data.country !== undefined ? { country: data.country?.trim() || null } : {}),
@@ -801,13 +884,17 @@ export class MedicinesService {
   }
 
   async deleteManufacturer(id: string) {
+    const mfgId = parseBigInt(id, 'Manufacturer ID');
+    const existing = await this.prisma.manufacturer.findUnique({ where: { id: mfgId } });
+    if (!existing) throw new NotFoundException(`Manufacturer ${id} not found`);
+
     const count = await this.prisma.medicine.count({
-      where: { manufacturerId: BigInt(id), deletedAt: null }
+      where: { manufacturerId: mfgId, deletedAt: null }
     });
     if (count > 0) {
       throw new BadRequestException(`Cannot delete manufacturer linked to ${count} medicine(s). You can deactivate it instead.`);
     }
-    await this.prisma.manufacturer.delete({ where: { id: BigInt(id) } });
+    await this.prisma.manufacturer.delete({ where: { id: mfgId } });
     return { success: true, message: 'Manufacturer deleted successfully' };
   }
 
@@ -829,8 +916,12 @@ export class MedicinesService {
   }
 
   async updateGeneric(id: string, data: Partial<{ name: string; therapeuticClass?: string; notes?: string }>) {
+    const genId = parseBigInt(id, 'Generic ID');
+    const existing = await this.prisma.genericMolecule.findUnique({ where: { id: genId } });
+    if (!existing) throw new NotFoundException(`Generic molecule ${id} not found`);
+
     return await this.prisma.genericMolecule.update({
-      where: { id: BigInt(id) },
+      where: { id: genId },
       data: {
         ...(data.name ? { name: data.name.trim() } : {}),
         ...(data.therapeuticClass !== undefined ? { therapeuticClass: data.therapeuticClass?.trim() || null } : {}),
@@ -840,13 +931,17 @@ export class MedicinesService {
   }
 
   async deleteGeneric(id: string) {
+    const genId = parseBigInt(id, 'Generic ID');
+    const existing = await this.prisma.genericMolecule.findUnique({ where: { id: genId } });
+    if (!existing) throw new NotFoundException(`Generic molecule ${id} not found`);
+
     const count = await this.prisma.medicine.count({
-      where: { genericId: BigInt(id), deletedAt: null }
+      where: { genericId: genId, deletedAt: null }
     });
     if (count > 0) {
       throw new BadRequestException(`Cannot delete generic molecule linked to ${count} medicine(s).`);
     }
-    await this.prisma.genericMolecule.delete({ where: { id: BigInt(id) } });
+    await this.prisma.genericMolecule.delete({ where: { id: genId } });
     return { success: true, message: 'Generic molecule deleted successfully' };
   }
 
@@ -873,6 +968,7 @@ export class MedicinesService {
     let importedCount = 0;
     let skippedCount = 0;
     const errors: string[] = [];
+    const seenBarcodes = new Set<string>();
 
     for (let index = 0; index < items.length; index++) {
       const row = items[index];
@@ -889,19 +985,15 @@ export class MedicinesService {
           continue;
         }
 
-        // Determine dosage form
-        let formStr = (row.dosageForm || 'TABLET').toUpperCase().trim();
-        const validForms = ['TABLET', 'CAPSULE', 'SYRUP', 'SUSPENSION', 'INJECTION', 'CREAM', 'OINTMENT'];
-        if (!validForms.includes(formStr)) {
-          formStr = 'TABLET';
-        }
+        // Determine dosage form via canonical normalization
+        const formStr = normalizeDosageForm(row.dosageForm);
 
         // Check duplicate
         const existing = await this.prisma.medicine.findFirst({
           where: {
             brandName,
             strength,
-            dosageForm: formStr as any,
+            dosageForm: formStr,
             deletedAt: null
           }
         });
@@ -916,7 +1008,7 @@ export class MedicinesService {
         if (row.categoryName && categoryMap.has(row.categoryName.toLowerCase().trim())) {
           catId = categoryMap.get(row.categoryName.toLowerCase().trim())!;
         } else if (row.categoryId) {
-          catId = BigInt(row.categoryId);
+          catId = parseBigInt(row.categoryId, 'Category ID');
         }
 
         // Resolve or create Manufacturer
@@ -951,8 +1043,24 @@ export class MedicinesService {
           }
         }
 
-        // Barcode
+        // Barcode with duplicate pre-check
         const barcode = row.barcode && row.barcode.trim() ? row.barcode.trim() : null;
+        if (barcode) {
+          if (seenBarcodes.has(barcode)) {
+            skippedCount++;
+            errors.push(`Row ${rowNum}: Duplicate barcode "${barcode}" within import payload.`);
+            continue;
+          }
+          const existingBarcode = await this.prisma.medicine.findFirst({
+            where: { barcode, deletedAt: null }
+          });
+          if (existingBarcode) {
+            skippedCount++;
+            errors.push(`Row ${rowNum}: Barcode "${barcode}" is already assigned to "${existingBarcode.brandName}".`);
+            continue;
+          }
+          seenBarcodes.add(barcode);
+        }
 
         const purchasePrice = row.purchasePrice ? Number(row.purchasePrice) : null;
         const sellingPrice = row.sellingPrice ? Number(row.sellingPrice) : null;
@@ -995,7 +1103,9 @@ export class MedicinesService {
         const initialQty = Number(row.initialStock || row.quantity || 0);
         if (initialQty > 0) {
           const batchNumber = row.initialBatchNumber || row.batchNumber || `LOT-${new Date().getFullYear()}-${String(index + 1).padStart(3, '0')}`;
-          const expDate = row.expiryDate ? new Date(row.expiryDate) : new Date(Date.now() + 365 * 24 * 3600 * 1000);
+          const expDate = row.expiryDate
+            ? parseValidDate(row.expiryDate, 'Expiry date')
+            : new Date(Date.now() + 365 * 24 * 3600 * 1000);
 
           const batch = await this.prisma.medicineBatch.create({
             data: {
@@ -1010,10 +1120,11 @@ export class MedicinesService {
             }
           });
 
+          const movementUserId = await this.resolveMovementUserId(userId);
           await this.prisma.stockMovement.create({
             data: {
               batchId: batch.id,
-              userId: userId ? BigInt(userId) : 1n,
+              userId: movementUserId,
               movementType: MovementType.PURCHASE,
               quantityDelta: new Prisma.Decimal(initialQty),
               balanceAfter: new Prisma.Decimal(initialQty),

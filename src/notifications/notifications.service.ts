@@ -2,6 +2,8 @@ import { Injectable, BadRequestException, NotFoundException, Logger, ForbiddenEx
 import { PrismaService } from '../database/prisma.service';
 import { SendWhatsappReminderDto } from './dto/send-reminder.dto';
 import { NotificationChannel, NotificationStatus } from '@prisma/client';
+import * as crypto from 'crypto';
+import { parseBigInt } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class NotificationsService {
@@ -11,7 +13,7 @@ export class NotificationsService {
 
   async getLogs(customerId?: string) {
     return await this.prisma.notificationLog.findMany({
-      where: customerId ? { customerId: BigInt(customerId) } : {},
+      where: customerId ? { customerId: parseBigInt(customerId, 'Customer ID') } : {},
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: {
@@ -22,9 +24,102 @@ export class NotificationsService {
     });
   }
 
+  private async sendToMetaWhatsAppApi(
+    toPhone: string,
+    textOrTemplate: any
+  ): Promise<{ messageId: string | null; status: NotificationStatus; errorMessage?: string }> {
+    const token = process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_API_TOKEN;
+    const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+    const apiUrl = (process.env.WHATSAPP_API_URL || 'https://graph.facebook.com/v19.0').replace(/\/+$/, '');
+    const cleanPhone = toPhone.replace(/\D/g, '');
+
+    const isPlaceholderToken =
+      !token ||
+      token === 'YOUR_PERMANENT_META_SYSTEM_USER_TOKEN' ||
+      token.includes('demo') ||
+      token.includes('test');
+    const isPlaceholderPhoneId = !phoneId || phoneId === 'YOUR_PHONE_NUMBER_ID';
+
+    if (isPlaceholderToken || isPlaceholderPhoneId) {
+      const reason = 'Meta WhatsApp Business API credentials (WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID) are not configured.';
+      this.logger.warn(reason);
+      return {
+        messageId: null,
+        status: NotificationStatus.FAILED,
+        errorMessage: reason
+      };
+    }
+
+    try {
+      const url = `${apiUrl}/${phoneId}/messages`;
+      const body =
+        typeof textOrTemplate === 'string'
+          ? {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: cleanPhone,
+              type: 'text',
+              text: { preview_url: false, body: textOrTemplate }
+            }
+          : {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: cleanPhone,
+              ...textOrTemplate
+            };
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const wamid = data?.messages?.[0]?.id;
+        if (wamid) {
+          return { messageId: wamid, status: NotificationStatus.SENT };
+        }
+        return {
+          messageId: null,
+          status: NotificationStatus.FAILED,
+          errorMessage: 'Meta Graph API response did not include a message ID'
+        };
+      }
+
+      const errData = await res.text();
+      const errMsg = `Meta Graph API error ${res.status}: ${errData}`;
+      this.logger.warn(errMsg);
+      return {
+        messageId: null,
+        status: NotificationStatus.FAILED,
+        errorMessage: errMsg
+      };
+    } catch (err: any) {
+      const errMsg = `Failed to dispatch message to Meta Graph API: ${err.message}`;
+      this.logger.warn(errMsg);
+      return {
+        messageId: null,
+        status: NotificationStatus.FAILED,
+        errorMessage: errMsg
+      };
+    }
+  }
+
   async sendReminder(dto: SendWhatsappReminderDto) {
     const customer = await this.prisma.customer.findUnique({
-      where: { id: BigInt(dto.customerId) }
+      where: { id: parseBigInt(dto.customerId, 'Customer ID') }
     });
     if (!customer) throw new NotFoundException(`Customer ${dto.customerId} not found`);
 
@@ -44,7 +139,10 @@ export class NotificationsService {
       pharmacyContact: '+94 11 234 5678'
     };
 
-    const providerMessageId = `wamid.HBgM${Date.now()}`;
+    const dispatch = await this.sendToMetaWhatsAppApi(
+      customer.phone,
+      `Hello ${customer.name}, this is a reminder from your pharmacy to take ${dto.medicineName}: ${dto.dosageInstruction}. Scheduled time: ${dto.scheduledTime || 'DAILY'}.`
+    );
 
     // Record notification log entry
     const log = await this.prisma.notificationLog.create({
@@ -54,20 +152,22 @@ export class NotificationsService {
         recipientPhone: customer.phone,
         templateName,
         payload,
-        providerMessageId,
-        status: NotificationStatus.SENT,
-        sentAt: new Date()
+        providerMessageId: dispatch.messageId,
+        status: dispatch.status,
+        errorMessage: dispatch.errorMessage || null,
+        sentAt: dispatch.status === NotificationStatus.SENT ? new Date() : null
       }
     });
 
-    this.logger.log(`WhatsApp reminder sent to ${customer.phone} (${customer.name}) for ${dto.medicineName}`);
+    this.logger.log(`WhatsApp reminder dispatch status=${dispatch.status} for ${customer.phone} (${customer.name})`);
 
     return {
-      success: true,
+      success: dispatch.status === NotificationStatus.SENT,
       logId: log.id.toString(),
       recipient: customer.phone,
-      providerMessageId,
-      status: 'SENT'
+      providerMessageId: dispatch.messageId,
+      status: dispatch.status,
+      errorMessage: dispatch.errorMessage
     };
   }
 
@@ -76,12 +176,14 @@ export class NotificationsService {
     const eligibleCustomers = await this.prisma.customer.findMany({
       where: {
         whatsappConsent: true
-      },
-      take: 20
+      }
     });
 
-    const results = [];
+    const results: any[] = [];
     for (const c of eligibleCustomers) {
+      const reminderText = `Good ${timeSlot.toLowerCase()} from ${process.env.PHARMACY_NAME || 'PharmaSys'}. Please remember to take your scheduled medications.`;
+      const dispatch = await this.sendToMetaWhatsAppApi(c.phone, reminderText);
+
       const log = await this.prisma.notificationLog.create({
         data: {
           customerId: c.id,
@@ -91,11 +193,12 @@ export class NotificationsService {
           payload: {
             timeSlot,
             patientName: c.name,
-            reminderMessage: `Good ${timeSlot.toLowerCase()} from ${process.env.PHARMACY_NAME || 'PharmaSys'}. Please remember to take your scheduled medications.`
+            reminderMessage: reminderText
           },
-          providerMessageId: `wamid.HBgM${Date.now()}${Math.floor(Math.random() * 1000)}`,
-          status: NotificationStatus.DELIVERED,
-          sentAt: new Date()
+          providerMessageId: dispatch.messageId,
+          status: dispatch.status,
+          errorMessage: dispatch.errorMessage || null,
+          sentAt: dispatch.status === NotificationStatus.SENT ? new Date() : null
         }
       });
       results.push(log);
@@ -103,46 +206,60 @@ export class NotificationsService {
 
     return {
       timeSlot,
-      dispatchedCount: results.length,
+      dispatchedCount: results.filter((r) => r.status === NotificationStatus.SENT).length,
+      failedCount: results.filter((r) => r.status === NotificationStatus.FAILED).length,
       timestamp: new Date().toISOString()
     };
   }
 
   async sendTestNotification(phone = '+94771234567') {
-    const providerMessageId = `wamid.HBgM${Date.now()}`;
+    const messageText = `${process.env.PHARMACY_NAME || 'PharmaSys'} WhatsApp Business API connectivity test.`;
+    const dispatch = await this.sendToMetaWhatsAppApi(phone, messageText);
+
     const log = await this.prisma.notificationLog.create({
       data: {
         channel: NotificationChannel.WHATSAPP,
         recipientPhone: phone,
         templateName: 'pharmacy_system_connectivity_test',
         payload: {
-          message: `${process.env.PHARMACY_NAME || 'PharmaSys'} WhatsApp Business API connectivity test successful.`,
+          message: messageText,
           testedAt: new Date().toISOString()
         },
-        providerMessageId,
-        status: NotificationStatus.SENT,
-        sentAt: new Date()
+        providerMessageId: dispatch.messageId,
+        status: dispatch.status,
+        errorMessage: dispatch.errorMessage || null,
+        sentAt: dispatch.status === NotificationStatus.SENT ? new Date() : null
       }
     });
 
     return {
-      success: true,
-      providerMessageId,
-      status: 'SENT',
+      success: dispatch.status === NotificationStatus.SENT,
+      providerMessageId: dispatch.messageId,
+      status: dispatch.status,
+      errorMessage: dispatch.errorMessage,
       logId: log.id.toString(),
       recipient: phone
     };
   }
 
   async getConfig() {
+    const token = process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_API_TOKEN || '';
+    const appSecret = process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '';
+    const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '';
+    const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+
     return {
       apiUrl: process.env.WHATSAPP_API_URL || 'https://graph.facebook.com/v19.0',
-      phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || '',
-      wabaId: process.env.WHATSAPP_WABA_ID || '',
-      hasToken: Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_ACCESS_TOKEN !== 'YOUR_PERMANENT_META_SYSTEM_USER_TOKEN'),
+      phoneNumberId: phoneId === 'YOUR_PHONE_NUMBER_ID' ? '' : phoneId,
+      wabaId: process.env.WHATSAPP_WABA_ID === 'YOUR_WHATSAPP_BUSINESS_ACCOUNT_ID' ? '' : (process.env.WHATSAPP_WABA_ID || ''),
+      hasToken: Boolean(token && token !== 'YOUR_PERMANENT_META_SYSTEM_USER_TOKEN'),
       webhookUrl: process.env.WHATSAPP_WEBHOOK_URL || '',
-      webhookVerifyToken: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '',
-      webhookVerified: true,
+      hasWebhookVerifyToken: Boolean(verifyToken),
+      webhookVerified: Boolean(
+        verifyToken &&
+          appSecret &&
+          appSecret !== 'YOUR_META_APP_SECRET'
+      ),
       queueStatus: 'ACTIVE',
       rateLimitPerSec: Number(process.env.WHATSAPP_RATE_LIMIT_PER_SEC) || 10,
       autoRules: {
@@ -274,24 +391,36 @@ export class NotificationsService {
   }
 
   async retryNotification(logId: string) {
+    const parsedId = parseBigInt(logId, 'Log ID');
     const log = await this.prisma.notificationLog.findUnique({
-      where: { id: BigInt(logId) }
+      where: { id: parsedId }
     });
     if (!log) throw new NotFoundException(`Notification log ${logId} not found`);
 
+    const payloadObj = (log.payload as Record<string, any>) || {};
+    const messageBody =
+      payloadObj.customText ||
+      payloadObj.reminderMessage ||
+      payloadObj.message ||
+      `Notification from ${process.env.PHARMACY_NAME || 'PharmaSys'}`;
+    const dispatch = await this.sendToMetaWhatsAppApi(log.recipientPhone, messageBody);
+
     const updated = await this.prisma.notificationLog.update({
-      where: { id: BigInt(logId) },
+      where: { id: parsedId },
       data: {
-        status: NotificationStatus.SENT,
-        errorMessage: null,
-        providerMessageId: `wamid.HBgM_RETRY_${Date.now()}`,
-        sentAt: new Date()
+        status: dispatch.status,
+        errorMessage: dispatch.errorMessage || null,
+        providerMessageId: dispatch.messageId,
+        sentAt: dispatch.status === NotificationStatus.SENT ? new Date() : log.sentAt
       }
     });
 
     return {
-      success: true,
-      message: `Message ${logId} queued for retry`,
+      success: dispatch.status === NotificationStatus.SENT,
+      message:
+        dispatch.status === NotificationStatus.SENT
+          ? `Message ${logId} resent successfully`
+          : dispatch.errorMessage || `Message ${logId} retry failed`,
       log: {
         ...updated,
         id: updated.id.toString(),
@@ -310,20 +439,18 @@ export class NotificationsService {
   }) {
     let customerIdBigInt: bigint | null = null;
     if (dto.customerId) {
-      customerIdBigInt = BigInt(dto.customerId);
+      customerIdBigInt = parseBigInt(dto.customerId, 'Customer ID');
       const customer = await this.prisma.customer.findUnique({ where: { id: customerIdBigInt } });
       if (customer && !customer.whatsappConsent && !dto.isTransactional) {
         throw new BadRequestException(`Customer ${customer.name} has not provided consent for WhatsApp messages.`);
       }
-      if (customer && !customer.whatsappConsent && dto.isTransactional) {
-        await this.prisma.customer.update({
-          where: { id: customer.id },
-          data: { whatsappConsent: true, consentAt: new Date() }
-        });
-      }
     }
 
-    const providerMessageId = `wamid.HBgM${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const dispatch = await this.sendToMetaWhatsAppApi(
+      dto.phone,
+      dto.customText || `Notification from ${process.env.PHARMACY_NAME || 'PharmaSys'}`
+    );
+
     const log = await this.prisma.notificationLog.create({
       data: {
         customerId: customerIdBigInt,
@@ -335,18 +462,20 @@ export class NotificationsService {
           params: dto.params,
           sentAt: new Date().toISOString()
         },
-        providerMessageId,
-        status: NotificationStatus.SENT,
-        sentAt: new Date()
+        providerMessageId: dispatch.messageId,
+        status: dispatch.status,
+        errorMessage: dispatch.errorMessage || null,
+        sentAt: dispatch.status === NotificationStatus.SENT ? new Date() : null
       }
     });
 
     return {
-      success: true,
+      success: dispatch.status === NotificationStatus.SENT,
       logId: log.id.toString(),
       recipient: dto.phone,
-      providerMessageId,
-      status: 'SENT'
+      providerMessageId: dispatch.messageId,
+      status: dispatch.status,
+      errorMessage: dispatch.errorMessage
     };
   }
 
@@ -356,15 +485,58 @@ export class NotificationsService {
   verifyWebhook(mode?: string, token?: string, challenge?: string): string {
     const expectedToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
 
-    this.logger.log(`WhatsApp Webhook GET Verification: mode="${mode}", token="${token}"`);
+    this.logger.log(`WhatsApp Webhook GET Verification: mode="${mode}"`);
 
     if (mode === 'subscribe' && token && expectedToken && token === expectedToken) {
       this.logger.log(`WhatsApp Webhook verified successfully! Returning challenge: ${challenge}`);
       return challenge || '';
     }
 
-    this.logger.warn(`WhatsApp Webhook verification rejected: Token mismatch or invalid mode. Received token="${token}"`);
+    this.logger.warn(`WhatsApp Webhook verification rejected: Token mismatch or invalid mode.`);
     throw new ForbiddenException('Invalid verification token or mode');
+  }
+
+  /**
+   * Verify incoming Meta WhatsApp Webhook POST signature (X-Hub-Signature-256)
+   */
+  verifyWebhookSignature(rawBody: any, signatureHeader?: string): boolean {
+    const appSecret = process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET;
+    if (!appSecret || appSecret === 'YOUR_META_APP_SECRET') {
+      this.logger.warn('Rejected WhatsApp Webhook: WHATSAPP_APP_SECRET is not configured');
+      return false;
+    }
+
+    if (!signatureHeader) {
+      return false;
+    }
+
+    const parts = signatureHeader.split('=');
+    const signature = parts[1];
+    if (!signature) {
+      return false;
+    }
+
+    const payload = Buffer.isBuffer(rawBody)
+      ? rawBody
+      : typeof rawBody === 'string'
+      ? Buffer.from(rawBody)
+      : Buffer.from(JSON.stringify(rawBody));
+
+    const expectedHash = crypto
+      .createHmac('sha256', appSecret)
+      .update(payload)
+      .digest('hex');
+
+    try {
+      const sigBuf = Buffer.from(signature, 'hex');
+      const expBuf = Buffer.from(expectedHash, 'hex');
+      if (sigBuf.length !== expBuf.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(sigBuf, expBuf);
+    } catch {
+      return false;
+    }
   }
 
   /**

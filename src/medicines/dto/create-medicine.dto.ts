@@ -11,6 +11,7 @@ import {
   ValidateNested
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { PartialType } from '@nestjs/swagger';
 import { DosageForm } from '@prisma/client';
 
 export class MedicineUnitDto {
@@ -237,3 +238,5 @@ export class CreateMedicineDto {
   @Type(() => MedicineUnitDto)
   units?: MedicineUnitDto[];
 }
+
+export class UpdateMedicineDto extends PartialType(CreateMedicineDto) {}

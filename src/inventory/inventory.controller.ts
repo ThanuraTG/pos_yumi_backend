@@ -1,5 +1,6 @@
 import { Controller, Get, Post, Patch, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { InventoryService } from './inventory.service';
+import { CreateAdjustmentDto } from './dto/create-adjustment.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -38,7 +39,7 @@ export class InventoryController {
   @RequirePermissions('inventory.adjust')
   async createAdjustment(
     @CurrentUser('sub') userId: string,
-    @Body() body: any
+    @Body() body: CreateAdjustmentDto
   ) {
     return await this.inventoryService.createAdjustment(userId, body);
   }

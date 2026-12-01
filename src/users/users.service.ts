@@ -1,7 +1,8 @@
-import { Injectable, ConflictException, NotFoundException } from '@nestjs/common';
+import { Injectable, ConflictException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { CreateUserDto, UpdateUserDto } from './dto/create-user.dto';
 import * as argon2 from 'argon2';
+import { parseBigInt } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class UsersService {
@@ -69,6 +70,11 @@ export class UsersService {
     const roles = await this.prisma.role.findMany({
       where: { name: { in: dto.roles } }
     });
+    if (roles.length !== dto.roles.length) {
+      const foundNames = new Set(roles.map((r) => r.name));
+      const invalid = dto.roles.filter((r) => !foundNames.has(r));
+      throw new BadRequestException(`Unknown role(s): ${invalid.join(', ')}`);
+    }
 
     const user = await this.prisma.user.create({
       data: {
@@ -102,8 +108,9 @@ export class UsersService {
   }
 
   async update(id: string, dto: UpdateUserDto) {
+    const userId = parseBigInt(id, 'User ID');
     const user = await this.prisma.user.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: userId }
     });
     if (!user) throw new NotFoundException(`User ${id} not found`);
 
@@ -111,23 +118,28 @@ export class UsersService {
       if (dto.roles && dto.roles.length > 0) {
         // Clear existing roles
         await tx.userRole.deleteMany({
-          where: { userId: BigInt(id) }
+          where: { userId }
         });
 
         const newRoles = await tx.role.findMany({
           where: { name: { in: dto.roles } }
         });
+        if (newRoles.length !== dto.roles.length) {
+          const foundNames = new Set(newRoles.map((r) => r.name));
+          const invalid = dto.roles.filter((r) => !foundNames.has(r));
+          throw new BadRequestException(`Unknown role(s): ${invalid.join(', ')}`);
+        }
 
         await tx.userRole.createMany({
           data: newRoles.map((r) => ({
-            userId: BigInt(id),
+            userId,
             roleId: r.id
           }))
         });
       }
 
       const updated = await tx.user.update({
-        where: { id: BigInt(id) },
+        where: { id: userId },
         data: {
           fullName: dto.fullName,
           phone: dto.phone,
@@ -153,15 +165,40 @@ export class UsersService {
   }
 
   async toggleActive(id: string) {
+    const userId = parseBigInt(id, 'User ID');
     const user = await this.prisma.user.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: userId }
     });
     if (!user) throw new NotFoundException(`User ${id} not found`);
 
-    return await this.prisma.user.update({
-      where: { id: BigInt(id) },
-      data: { isActive: !user.isActive }
+    const updated = await this.prisma.user.update({
+      where: { id: userId },
+      data: { isActive: !user.isActive },
+      select: {
+        id: true,
+        username: true,
+        email: true,
+        fullName: true,
+        phone: true,
+        isActive: true,
+        lastLoginAt: true,
+        createdAt: true,
+        roles: {
+          include: {
+            role: {
+              select: { id: true, name: true, displayName: true }
+            }
+          }
+        }
+      }
     });
+
+    return {
+      ...updated,
+      id: updated.id.toString(),
+      roles: updated.roles.map((r) => r.role.name),
+      roleDetails: updated.roles.map((r) => r.role)
+    };
   }
 }
 

@@ -373,6 +373,7 @@ model MedicineBatch {
   saleItems           SaleItem[]
   adjustmentItems     StockAdjustmentItem[]
   salesReturnItems    SalesReturnItem[]
+  purchaseReturnItems PurchaseReturnItem[]
 
   @@unique([medicineId, batchNumber], name: "uk_medicine_batch")
   @@index([expiryDate])
@@ -586,6 +587,7 @@ model PurchaseReturnItem {
   lineTotal        Decimal @map("line_total") @db.Decimal(12, 2)
 
   purchaseReturn PurchaseReturn @relation(fields: [purchaseReturnId], references: [id], onDelete: Cascade)
+  batch          MedicineBatch  @relation(fields: [batchId], references: [id])
 
   @@map("purchase_return_items")
 }

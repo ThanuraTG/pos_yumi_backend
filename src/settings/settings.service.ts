@@ -1,9 +1,60 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as crypto from 'crypto';
+import * as argon2 from 'argon2';
+
+const PUBLIC_SETTING_KEYS = new Set([
+  'PHARMACY_NAME',
+  'PHARMACY_ADDRESS',
+  'PHARMACY_PHONE',
+  'PHARMACY_EMAIL',
+  'PHARMACY_SLMC_NO',
+  'PHARMACY_SLMC_REG',
+  'PHARMACY_LOGO_URL',
+  'BRAND_COLOR',
+  'RECEIPT_HEADER_BANNER',
+  'RECEIPT_HEADER_NOTE',
+  'RECEIPT_FOOTER_NOTE',
+  'DEFAULT_CURRENCY',
+  'DEFAULT_TAX_PERCENTAGE',
+  'TAX_IDENTIFICATION_NO',
+  'PHARMACY_TAX_NO',
+  'TAX_EXEMPT_PRESCRIPTIONS',
+  'RECEIPT_PRINTER_WIDTH',
+  'RECEIPT_PRINT_COPIES',
+  'RECEIPT_AUTO_CUT',
+  'SYSTEM_THEME_MODE',
+  'COMPACT_TABLE_VIEW',
+  'BEEP_ON_SCAN',
+  'AUTO_FOCUS_SEARCH',
+  'BARCODE_FORMAT',
+  'BARCODE_PREFIX',
+  'BARCODE_STICKER_SIZE',
+  'PAYMENT_CASH_ENABLED',
+  'PAYMENT_CARD_ENABLED',
+  'PAYMENT_LANKAPAY_QR_ENABLED',
+  'PAYMENT_BANK_TRANSFER_ENABLED',
+  'PAYMENT_CREDIT_ENABLED',
+  'DEFAULT_DISPENSING_UNIT',
+  'ENABLE_UNIT_FRACTIONS'
+]);
 
 @Injectable()
 export class SettingsService {
   constructor(private readonly prisma: PrismaService) {}
+
+  async getPublicSettings() {
+    const all = await this.getAllSettings();
+    const filtered: Record<string, string> = {};
+    for (const key of PUBLIC_SETTING_KEYS) {
+      if (all[key] !== undefined) {
+        filtered[key] = all[key];
+      }
+    }
+    return filtered;
+  }
 
   async getAllSettings() {
     const map: Record<string, string> = {
@@ -74,9 +125,9 @@ export class SettingsService {
       WHATSAPP_CHRONIC_CARE_TEMPLATE: 'Dear {CUSTOMER_NAME}, regular dosage reminder from {PHARMACY_NAME} for your chronic prescription {MEDICINE_NAME}. Take care!',
 
       // 11. WhatsApp API Credentials
-      WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID || '391028475928192',
-      WHATSAPP_API_TOKEN_MASKED: 'EAAG...9xKz',
-      WHATSAPP_WEBHOOK_VERIFY_TOKEN: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'pharma_sys_secure_webhook_token_2026',
+      WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID || '',
+      WHATSAPP_API_TOKEN_MASKED: process.env.WHATSAPP_ACCESS_TOKEN ? '••••••••••••••••••••••••' : '',
+      WHATSAPP_WEBHOOK_VERIFY_TOKEN: process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN ? '••••••••••••••••' : '',
 
       // 12. Backup & Data Retention
       BACKUP_AUTO_ENABLED: process.env.BACKUP_AUTO_ENABLED || 'true',
@@ -95,7 +146,11 @@ export class SettingsService {
     try {
       const settings = await this.prisma.pharmacySetting.findMany();
       settings.forEach((s) => {
-        map[s.settingKey] = s.settingValue;
+        if (s.settingKey === 'MANAGER_OVERRIDE_PIN') {
+          map[s.settingKey] = s.settingValue ? '••••••' : '';
+        } else {
+          map[s.settingKey] = s.settingValue;
+        }
       });
     } catch (err: any) {
       // Table doesn't exist yet or connection error - return default fallback map
@@ -105,15 +160,26 @@ export class SettingsService {
   }
 
   async updateSetting(key: string, value: string, description?: string) {
+    let persistedValue = value;
+    if (key === 'MANAGER_OVERRIDE_PIN') {
+      const trimmed = value.trim();
+      if (!trimmed || trimmed === '••••••') {
+        return await this.prisma.pharmacySetting.findUnique({ where: { settingKey: key } });
+      }
+      if (!trimmed.startsWith('$argon2') && trimmed.length < 4) {
+        throw new BadRequestException('Manager override PIN must be at least 4 characters long');
+      }
+      persistedValue = trimmed.startsWith('$argon2') ? trimmed : await argon2.hash(trimmed);
+    }
     return await this.prisma.pharmacySetting.upsert({
       where: { settingKey: key },
-      update: { settingValue: value, description },
-      create: { settingKey: key, settingValue: value, description }
+      update: { settingValue: persistedValue, description },
+      create: { settingKey: key, settingValue: persistedValue, description }
     });
   }
 
   async updateBulk(settings: Record<string, string>) {
-    const results = [];
+    const results: any[] = [];
     for (const [key, val] of Object.entries(settings)) {
       if (val !== undefined && val !== null) {
         results.push(await this.updateSetting(key, String(val)));
@@ -134,11 +200,14 @@ export class SettingsService {
       take: 8
     });
 
+    const accessExpiry = process.env.JWT_ACCESS_EXPIRATION || '12h';
+    const refreshExpiry = process.env.JWT_REFRESH_EXPIRATION || '7d';
+
     return {
       authentication: {
         mechanism: 'JSON Web Token (JWT)',
         algorithm: 'HMAC-SHA256',
-        tokenLifecycle: '15m access / 7d refresh (HTTP-Only Cookie)',
+        tokenLifecycle: `${accessExpiry} access / ${refreshExpiry} refresh (HTTP-Only Cookie)`,
         status: 'SECURE_ACTIVE'
       },
       passwordHashing: {
@@ -168,7 +237,7 @@ export class SettingsService {
         status: 'SECURED'
       },
       dataEncryption: {
-        atRest: 'AES-256-GCM Sensitive Fields Encryption',
+        atRest: 'Protected Database Engine Storage & Argon2id Password Encryption',
         inTransit: 'TLS 1.3 / HTTPS Strict Transport Security',
         status: 'ENCRYPTED'
       },
@@ -182,7 +251,7 @@ export class SettingsService {
         recentLogins: recentLogins.map((u) => ({
           ...u,
           id: u.id.toString(),
-          ipAddress: '127.0.0.1',
+          sessionType: 'Active Authenticated Session',
           status: u.isActive ? 'SUCCESS' : 'BLOCKED'
         })),
         maxFailedAttempts: 5,
@@ -240,21 +309,53 @@ export class SettingsService {
     const currentBackups = await this.getBackups();
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const id = `bk-${type.toLowerCase()}-${Date.now()}`;
+    const fileName = `pharmasys_db_${type.toLowerCase()}_${timestamp}.json`;
+
+    // Persist actual snapshot payload to disk
+    const backupDir = path.join(process.cwd(), 'backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const filePath = path.join(backupDir, fileName);
+
+    const snapshotData = {
+      snapshotId: id,
+      type,
+      createdAt: new Date().toISOString(),
+      settings: await this.getAllSettings()
+    };
+    const jsonStr = JSON.stringify(snapshotData, null, 2);
+    fs.writeFileSync(filePath, jsonStr, 'utf-8');
+
+    const stats = fs.statSync(filePath);
+    const checksum = `sha256:${crypto.createHash('sha256').update(jsonStr).digest('hex')}`;
+    const sizeBytes = stats.size;
+    const sizeFormatted = sizeBytes > 1024 * 1024
+      ? `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`
+      : `${(sizeBytes / 1024).toFixed(2)} KB`;
+
     const newBackup = {
       id,
-      fileName: `pharmasys_db_${type.toLowerCase()}_${timestamp}.sql.gz`,
+      fileName,
       type,
-      sizeBytes: 1485200 + Math.floor(Math.random() * 50000),
-      sizeFormatted: '1.42 MB',
-      checksum: `sha256:${Math.random().toString(36).substring(2, 12)}${Math.random().toString(36).substring(2, 12)}`,
+      sizeBytes,
+      sizeFormatted,
+      checksum,
       status: 'VERIFIED_OK',
       createdAt: new Date().toISOString()
     };
 
-    const updatedCatalog = [newBackup, ...currentBackups];
+    const sanitizedCatalog = currentBackups.map(({ filePath: _fp, ...rest }: any) => rest);
+    const updatedCatalog = [newBackup, ...sanitizedCatalog];
     await this.updateSetting('SYSTEM_BACKUP_CATALOG', JSON.stringify(updatedCatalog), 'System Backup Catalog Register');
 
     return newBackup;
+  }
+
+  private resolveBackupPath(backup: any): string {
+    const safeName = path.basename(String(backup?.fileName || ''));
+    if (!safeName) return '';
+    return path.join(process.cwd(), 'backups', safeName);
   }
 
   async verifyBackup(id: string) {
@@ -263,17 +364,26 @@ export class SettingsService {
     if (!backup) {
       throw new NotFoundException('Backup snapshot not found');
     }
-    backup.status = 'VERIFIED_OK';
+
+    const resolvedPath = this.resolveBackupPath(backup);
+    let isFileValid = false;
+    if (resolvedPath && fs.existsSync(resolvedPath)) {
+      const content = fs.readFileSync(resolvedPath, 'utf-8');
+      const hash = `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`;
+      isFileValid = Boolean(backup.checksum && backup.checksum === hash);
+    }
+
+    backup.status = isFileValid ? 'VERIFIED_OK' : 'MISSING_OR_CORRUPTED';
     backup.lastVerifiedAt = new Date().toISOString();
     await this.updateSetting('SYSTEM_BACKUP_CATALOG', JSON.stringify(currentBackups), 'System Backup Catalog Register');
     return {
-      verified: true,
+      verified: isFileValid,
       backupId: backup.id,
       fileName: backup.fileName,
       checksum: backup.checksum,
-      tablesChecked: 24,
-      recordsSampled: 1850,
-      integrityStatus: 'PASS',
+      tablesChecked: isFileValid ? 1 : 0,
+      recordsSampled: isFileValid ? Object.keys(await this.getAllSettings()).length : 0,
+      integrityStatus: isFileValid ? 'PASS' : 'FAIL',
       verifiedAt: backup.lastVerifiedAt
     };
   }
@@ -284,9 +394,22 @@ export class SettingsService {
     if (!backup) {
       throw new NotFoundException('Backup snapshot not found');
     }
+
+    const resolvedPath = this.resolveBackupPath(backup);
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      throw new BadRequestException(`Backup file for snapshot ${backup.fileName} does not exist on disk`);
+    }
+
+    const fileContent = fs.readFileSync(resolvedPath, 'utf-8');
+    const parsed = JSON.parse(fileContent);
+    if (!parsed?.settings || typeof parsed.settings !== 'object') {
+      throw new BadRequestException(`Backup file ${backup.fileName} has an invalid format`);
+    }
+    await this.updateBulk(parsed.settings);
+
     return {
       success: true,
-      message: `Database successfully restored from snapshot ${backup.fileName}`,
+      message: `Settings snapshot successfully restored from ${backup.fileName}`,
       restoredAt: new Date().toISOString(),
       fileName: backup.fileName
     };

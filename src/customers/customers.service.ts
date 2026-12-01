@@ -16,6 +16,7 @@ import {
   Prisma
 } from '@prisma/client';
 import { SRI_LANKA_DISTRICTS, SRI_LANKA_LOCATIONS } from './data/sri-lanka-locations';
+import { parseBigInt, parseValidDate } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class CustomersService {
@@ -226,7 +227,7 @@ export class CustomersService {
       finalWhatsappNumber = data.whatsappNumber ? this.normalizePhone(data.whatsappNumber) : normalizedPhone;
     }
 
-    const birthDate = data.birthday ? new Date(data.birthday) : null;
+    const birthDate = data.birthday ? parseValidDate(data.birthday, 'Birthday') : null;
 
     return await this.prisma.$transaction(async (tx) => {
       const customerCode = await this.customerIdService.generateNextCustomerCode(tx);
@@ -353,8 +354,9 @@ export class CustomersService {
    * Find single customer by ID
    */
   async findOne(id: string) {
+    const customerId = parseBigInt(id, 'Customer ID');
     const customer = await this.prisma.customer.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: customerId },
       include: {
         patients: {
           include: { prescriptions: true }
@@ -379,8 +381,9 @@ export class CustomersService {
    * Customer purchase & communication history
    */
   async getHistory(id: string) {
+    const customerId = parseBigInt(id, 'Customer ID');
     const customer = await this.prisma.customer.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: customerId },
       include: {
         sales: {
           include: {
@@ -431,7 +434,8 @@ export class CustomersService {
       status?: CustomerStatus;
     }
   ) {
-    const customer = await this.prisma.customer.findUnique({ where: { id: BigInt(id) } });
+    const customerId = parseBigInt(id, 'Customer ID');
+    const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw new NotFoundException('Customer not found');
 
     let normalizedPhone = customer.phone;
@@ -440,7 +444,7 @@ export class CustomersService {
       const existing = await this.prisma.customer.findFirst({
         where: {
           phone: normalizedPhone,
-          id: { not: BigInt(id) }
+          id: { not: customerId }
         }
       });
       if (existing) throw new ConflictException(`Phone number ${data.phone} is already in use by another customer`);
@@ -458,7 +462,7 @@ export class CustomersService {
     }
 
     return await this.prisma.customer.update({
-      where: { id: BigInt(id) },
+      where: { id: customerId },
       data: {
         name: data.name ?? customer.name,
         phone: normalizedPhone,
@@ -467,7 +471,7 @@ export class CustomersService {
         district: data.district !== undefined ? data.district : customer.district,
         city: data.city !== undefined ? data.city : customer.city,
         gender: data.gender !== undefined ? (data.gender || null) : customer.gender,
-        birthday: data.birthday !== undefined ? (data.birthday ? new Date(data.birthday) : null) : customer.birthday,
+        birthday: data.birthday !== undefined ? (data.birthday ? parseValidDate(data.birthday, 'Birthday') : null) : customer.birthday,
         hasWhatsapp: data.hasWhatsapp !== undefined ? data.hasWhatsapp : customer.hasWhatsapp,
         whatsappNumber: finalWhatsappNumber,
         familyMemberName: data.familyMemberName !== undefined ? data.familyMemberName : customer.familyMemberName,
@@ -485,13 +489,14 @@ export class CustomersService {
    * Toggle Customer Active / Inactive Status
    */
   async toggleStatus(id: string) {
-    const customer = await this.prisma.customer.findUnique({ where: { id: BigInt(id) } });
+    const customerId = parseBigInt(id, 'Customer ID');
+    const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw new NotFoundException('Customer not found');
 
     const nextStatus = customer.status === CustomerStatus.ACTIVE ? CustomerStatus.INACTIVE : CustomerStatus.ACTIVE;
 
     return await this.prisma.customer.update({
-      where: { id: BigInt(id) },
+      where: { id: customerId },
       data: { status: nextStatus },
       include: { patients: true }
     });
@@ -543,18 +548,60 @@ export class CustomersService {
   /**
    * Settle Credit balance
    */
-  async settleCredit(id: string, amount: number) {
-    const customer = await this.prisma.customer.findUnique({ where: { id: BigInt(id) } });
-    if (!customer) throw new NotFoundException('Customer not found');
+  async settleCredit(id: string, amount: number, paymentMethod?: string, notes?: string, userId?: string) {
+    const customerId = parseBigInt(id, 'Customer ID');
+    const resolvedActorId = userId ? parseBigInt(userId, 'User ID') : null;
+    const parsedAmount = Number(amount);
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      throw new BadRequestException('Settlement amount must be a positive number greater than 0');
+    }
 
-    const currentBalance = Number(customer.outstandingBalance || 0);
-    const newBalance = Math.max(0, currentBalance - Number(amount));
+    return await this.prisma.$transaction(async (tx) => {
+      const customer = await tx.customer.findUnique({ where: { id: customerId } });
+      if (!customer) throw new NotFoundException('Customer not found');
 
-    return await this.prisma.customer.update({
-      where: { id: BigInt(id) },
-      data: {
-        outstandingBalance: newBalance
+      const currentBalance = Number(customer.outstandingBalance || 0);
+      if (currentBalance <= 0) {
+        throw new BadRequestException('Customer has no outstanding credit balance to settle');
       }
+      if (parsedAmount > currentBalance + 0.01) {
+        throw new BadRequestException(
+          `Settlement amount (${parsedAmount.toFixed(2)}) exceeds outstanding balance (${currentBalance.toFixed(2)})`
+        );
+      }
+
+      const newBalance = Math.max(0, Number((currentBalance - parsedAmount).toFixed(2)));
+      this.logger.log(
+        `Customer ${customerId} credit settled by ${parsedAmount}. Old balance: ${currentBalance}, New balance: ${newBalance}. Method: ${paymentMethod || 'CASH'}, Notes: ${notes || 'N/A'}`
+      );
+
+      const updatedCustomer = await tx.customer.update({
+        where: { id: customerId },
+        data: {
+          outstandingBalance: newBalance
+        }
+      });
+
+      const actorId = resolvedActorId ?? (await tx.user.findFirst({ select: { id: true } }))?.id;
+      if (actorId) {
+        await tx.auditLog.create({
+          data: {
+            userId: actorId,
+            action: 'CUSTOMER_CREDIT_SETTLEMENT',
+            entityType: 'Customer',
+            entityId: customerId,
+            beforeData: { outstandingBalance: currentBalance },
+            afterData: {
+              outstandingBalance: newBalance,
+              settledAmount: parsedAmount,
+              paymentMethod: paymentMethod || 'CASH',
+              notes: notes || null
+            }
+          }
+        });
+      }
+
+      return updatedCustomer;
     });
   }
 
@@ -562,7 +609,8 @@ export class CustomersService {
     customerId: string,
     data: { fullName: string; age?: number; gender?: any; knownAllergies?: string; chronicConditions?: string }
   ) {
-    const customer = await this.prisma.customer.findUnique({ where: { id: BigInt(customerId) } });
+    const cId = parseBigInt(customerId, 'Customer ID');
+    const customer = await this.prisma.customer.findUnique({ where: { id: cId } });
     if (!customer) throw new NotFoundException('Customer not found');
 
     return await this.prisma.patient.create({
@@ -581,11 +629,12 @@ export class CustomersService {
     patientId: string,
     data: { fullName?: string; age?: number; gender?: any; knownAllergies?: string; chronicConditions?: string }
   ) {
-    const patient = await this.prisma.patient.findUnique({ where: { id: BigInt(patientId) } });
+    const pId = parseBigInt(patientId, 'Patient ID');
+    const patient = await this.prisma.patient.findUnique({ where: { id: pId } });
     if (!patient) throw new NotFoundException('Patient not found');
 
     return await this.prisma.patient.update({
-      where: { id: BigInt(patientId) },
+      where: { id: pId },
       data: {
         fullName: data.fullName ?? patient.fullName,
         age: data.age !== undefined ? (data.age ? Number(data.age) : null) : patient.age,
@@ -597,17 +646,19 @@ export class CustomersService {
   }
 
   async deletePatient(patientId: string) {
-    const patient = await this.prisma.patient.findUnique({ where: { id: BigInt(patientId) } });
+    const pId = parseBigInt(patientId, 'Patient ID');
+    const patient = await this.prisma.patient.findUnique({ where: { id: pId } });
     if (!patient) throw new NotFoundException('Patient not found');
 
     return await this.prisma.patient.delete({
-      where: { id: BigInt(patientId) }
+      where: { id: pId }
     });
   }
 
   async getPatient(patientId: string) {
+    const pId = parseBigInt(patientId, 'Patient ID');
     const patient = await this.prisma.patient.findUnique({
-      where: { id: BigInt(patientId) },
+      where: { id: pId },
       include: {
         customer: {
           include: {
@@ -632,8 +683,11 @@ export class CustomersService {
   }
 
   async updateConsent(id: string, consent: boolean) {
+    const customerId = parseBigInt(id, 'Customer ID');
+    const existing = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { id: true } });
+    if (!existing) throw new NotFoundException('Customer not found');
     return await this.prisma.customer.update({
-      where: { id: BigInt(id) },
+      where: { id: customerId },
       data: {
         whatsappConsent: consent,
         consentAt: consent ? new Date() : null

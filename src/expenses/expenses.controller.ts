@@ -3,7 +3,7 @@ import { ExpensesService } from './expenses.service';
 import { CreateExpenseDto, CreateExpenseCategoryDto } from './dto/create-expense.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
-import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { RequirePermissions, RequireAnyPermission } from '../common/decorators/require-permissions.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, PermissionsGuard)
@@ -12,7 +12,7 @@ export class ExpensesController {
   constructor(private readonly expensesService: ExpensesService) {}
 
   @Get()
-  @RequirePermissions('reports.view_pnl')
+  @RequireAnyPermission('reports.view_pnl', 'reports.view_profit')
   async findAll(
     @Query('dateFrom') dateFrom?: string,
     @Query('dateTo') dateTo?: string,
@@ -22,7 +22,7 @@ export class ExpensesController {
   }
 
   @Get('categories')
-  @RequirePermissions('reports.view_pnl')
+  @RequireAnyPermission('reports.view_pnl', 'reports.view_profit', 'cash_register.record_drop')
   async getCategories() {
     return await this.expensesService.getCategories();
   }

@@ -1,4 +1,5 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, Min, IsEnum, IsArray } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsInt, Min, IsEnum, IsArray, ValidateNested } from 'class-validator';
+import { Type } from 'class-transformer';
 import { PrescriptionStatus, Gender } from '@prisma/client';
 
 export class PrescribedItemDto {
@@ -77,6 +78,8 @@ export class CreatePrescriptionDto {
 
   @IsArray()
   @IsOptional()
+  @ValidateNested({ each: true })
+  @Type(() => PrescribedItemDto)
   prescribedItems?: PrescribedItemDto[];
 }
 

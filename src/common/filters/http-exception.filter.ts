@@ -17,35 +17,46 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
-    const status =
-      exception instanceof HttpException
-        ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+    const isHttp = exception instanceof HttpException;
+    const status = isHttp
+      ? exception.getStatus()
+      : HttpStatus.INTERNAL_SERVER_ERROR;
 
-    const message =
-      exception instanceof HttpException
-        ? exception.getResponse()
-        : 'Internal server error';
-
+    const resBody = isHttp ? exception.getResponse() : null;
     const errorMessage =
-      typeof message === 'object' && message !== null && 'message' in message
-        ? (message as any).message
-        : message;
+      resBody && typeof resBody === 'object' && 'message' in resBody
+        ? (resBody as any).message
+        : resBody || (exception instanceof Error ? exception.message : 'Internal server error');
+
+    const safeStringify = (val: unknown): string => {
+      try {
+        return JSON.stringify(val, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+      } catch {
+        return String(val);
+      }
+    };
 
     if (status >= 500) {
+      const stack = exception instanceof Error ? exception.stack : undefined;
+      const rawError = exception instanceof Error ? exception.message : safeStringify(exception);
       this.logger.error(
-        `[${request.method}] ${request.url} - Status: ${status} - Error: ${JSON.stringify(errorMessage)}`
+        `[${request.method}] ${request.url} - Status: ${status} - Error: ${rawError}`,
+        stack
       );
     } else {
       this.logger.warn(
-        `[${request.method}] ${request.url} - Status: ${status} - Message: ${JSON.stringify(errorMessage)}`
+        `[${request.method}] ${request.url} - Status: ${status} - Message: ${safeStringify(errorMessage)}`
       );
     }
+
+    const clientMessage = status >= 500 && process.env.NODE_ENV === 'production'
+      ? 'Internal server error'
+      : errorMessage;
 
     response.status(status).json({
       success: false,
       statusCode: status,
-      message: errorMessage,
+      message: clientMessage,
       timestamp: new Date().toISOString(),
       path: request.url
     });

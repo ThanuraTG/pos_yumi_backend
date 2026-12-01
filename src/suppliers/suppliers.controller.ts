@@ -1,6 +1,6 @@
 import { Controller, Get, Post, Body, Patch, Param, Query, UseGuards } from '@nestjs/common';
 import { SuppliersService } from './suppliers.service';
-import { CreateSupplierDto, RecordSupplierPaymentDto } from './dto/create-supplier.dto';
+import { CreateSupplierDto, RecordSupplierPaymentDto, UpdateSupplierDto } from './dto/create-supplier.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -31,7 +31,7 @@ export class SuppliersController {
 
   @Patch(':id')
   @RequirePermissions('suppliers.manage')
-  async update(@Param('id') id: string, @Body() dto: Partial<CreateSupplierDto>) {
+  async update(@Param('id') id: string, @Body() dto: UpdateSupplierDto) {
     return await this.suppliersService.update(id, dto);
   }
 

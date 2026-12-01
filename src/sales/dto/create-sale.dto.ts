@@ -7,7 +7,8 @@ import {
   Min,
   IsOptional,
   IsEnum,
-  IsBoolean
+  IsBoolean,
+  ArrayMinSize
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaymentMethod } from '@prisma/client';
@@ -79,15 +80,22 @@ export class CreateSaleDto {
 
   @IsNotEmpty()
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => SaleItemInputDto)
   items: SaleItemInputDto[];
 
   @IsNotEmpty()
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => PaymentInputDto)
   payments: PaymentInputDto[];
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  subtotal?: number;
 
   @IsOptional()
   @IsNumber()
@@ -99,9 +107,13 @@ export class CreateSaleDto {
   @Min(0)
   taxAmount?: number;
 
-  @IsNotEmpty()
+  @IsOptional()
   @IsNumber()
   @Min(0)
-  amountPaid: number;
+  amountPaid?: number;
+
+  @IsOptional()
+  @IsString()
+  managerPin?: string;
 }
 

@@ -766,10 +766,16 @@ export async function seedMockData() {
   console.log('\n[3/7] Seeding Mock Medicines & FEFO Batches...');
   const medMap: Record<string, bigint> = {};
   const batchMap: Record<string, bigint> = {};
+  const fallbackCategory = await prisma.category.findFirst({ orderBy: { id: 'asc' } });
 
   for (const m of mockMedicines) {
     // Resolve category, manufacturer, generic
     const cat = await prisma.category.findUnique({ where: { code: m.categoryCode } });
+    const targetCategoryId = cat?.id || fallbackCategory?.id;
+    if (!targetCategoryId) {
+      console.warn(`[WARN] Skipping medicine ${m.name}: No valid category found in database.`);
+      continue;
+    }
     const mfg = await prisma.manufacturer.findUnique({ where: { name: m.mfgKey } });
     const gen = await prisma.genericMolecule.findUnique({ where: { name: m.genericKey } });
 
@@ -787,7 +793,7 @@ export async function seedMockData() {
       brandName: m.brandName,
       barcode: m.barcode,
       skuCode: m.skuCode,
-      categoryId: cat ? cat.id : null,
+      categoryId: targetCategoryId,
       manufacturerId: mfg ? mfg.id : null,
       genericId: gen ? gen.id : null,
       strength: m.strength,

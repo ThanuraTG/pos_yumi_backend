@@ -3,6 +3,7 @@ import { PrismaService } from '../database/prisma.service';
 import { OpenSessionDto } from './dto/open-session.dto';
 import { CloseSessionDto } from './dto/close-session.dto';
 import { SessionStatus, PaymentMethod, SaleStatus } from '@prisma/client';
+import { parseBigInt, normalizePagination } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class CashSessionsService {
@@ -25,27 +26,52 @@ export class CashSessionsService {
       sessionEnd.setHours(23, 59, 59, 999);
 
       // Aggregate only sales that occurred during that session's calendar day
-      const cashPayments = await this.prisma.payment.aggregate({
+      const sales = await this.prisma.sale.findMany({
         where: {
-          sale: {
-            cashSessionId: session.id,
-            createdAt: { lte: sessionEnd },
-            status: { not: SaleStatus.VOIDED }
-          },
-          paymentMethod: PaymentMethod.CASH,
-          status: 'SUCCESS'
+          cashSessionId: session.id,
+          createdAt: { lte: sessionEnd },
+          status: { not: SaleStatus.VOIDED }
         },
-        _sum: { amount: true }
+        select: {
+          grandTotal: true,
+          changeAmount: true,
+          payments: {
+            where: { paymentMethod: PaymentMethod.CASH, status: 'SUCCESS' },
+            select: { amount: true }
+          }
+        }
       });
-      const totalCashSales = Number(cashPayments._sum.amount || 0);
+
+      let totalCashSales = 0;
+      for (const sale of sales) {
+        const rawCashSum = sale.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+        if (rawCashSum > 0) {
+          const change = Number(sale.changeAmount || 0);
+          const netCash = rawCashSum > Number(sale.grandTotal) ? Math.max(0, rawCashSum - change) : rawCashSum;
+          totalCashSales += netCash;
+        }
+      }
 
       const cashRefunds = await this.prisma.salesReturn.aggregate({
         where: {
-          sale: {
-            cashSessionId: session.id,
-            createdAt: { lte: sessionEnd }
-          },
-          refundMethod: 'CASH'
+          refundMethod: 'CASH',
+          OR: [
+            {
+              sale: {
+                cashSessionId: session.id,
+                createdAt: { lte: sessionEnd },
+                status: { not: SaleStatus.VOIDED }
+              }
+            },
+            {
+              processedBy: session.userId,
+              createdAt: { gte: session.openedAt, lte: sessionEnd },
+              sale: {
+                cashSessionId: { not: session.id },
+                status: { not: SaleStatus.VOIDED }
+              }
+            }
+          ]
         },
         _sum: { refundTotal: true }
       });
@@ -78,7 +104,7 @@ export class CashSessionsService {
   }
 
   async openSession(userId: string, dto: OpenSessionDto) {
-    const userBigInt = BigInt(userId);
+    const userBigInt = parseBigInt(userId, 'User ID');
 
     // Auto-close any expired past day session
     await this.autoCloseExpiredSessions(userBigInt);
@@ -114,7 +140,7 @@ export class CashSessionsService {
   }
 
   async getActiveSession(userId: string) {
-    const userBigInt = BigInt(userId);
+    const userBigInt = parseBigInt(userId, 'User ID');
 
     // 1. Auto-close any session left open from previous days
     await this.autoCloseExpiredSessions(userBigInt);
@@ -124,7 +150,7 @@ export class CashSessionsService {
     const todayEnd = new Date();
     todayEnd.setHours(23, 59, 59, 999);
 
-    let session = await this.prisma.cashSession.findFirst({
+    const session = await this.prisma.cashSession.findFirst({
       where: {
         userId: userBigInt,
         status: SessionStatus.OPEN,
@@ -140,86 +166,75 @@ export class CashSessionsService {
     });
 
     if (!session) {
-      // Auto-open today's active session with default float (5000) so POS trading is always daily and ready
-      session = await this.prisma.cashSession.create({
-        data: {
-          userId: userBigInt,
-          openingFloat: 5000.0,
-          status: SessionStatus.OPEN,
-          notes: 'Daily Cash Register Session',
-          openedAt: todayStart
-        },
-        include: {
-          user: { select: { fullName: true, username: true } },
-          expenses: {
-            where: { createdAt: { gte: todayStart, lte: todayEnd } },
-            select: { id: true, amount: true, description: true, createdAt: true }
-          }
-        }
-      });
-
-      // Re-link any sales made today to today's active session
-      await this.prisma.sale.updateMany({
-        where: {
-          cashierId: userBigInt,
-          createdAt: { gte: todayStart, lte: todayEnd }
-        },
-        data: {
-          cashSessionId: session.id
-        }
-      });
+      return null;
     }
 
     // 2. Calculate current expected cash on hand strictly for today
-    const cashPayments = await this.prisma.payment.aggregate({
+    const sales = await this.prisma.sale.findMany({
       where: {
-        sale: {
-          cashSessionId: session.id,
-          createdAt: { gte: todayStart, lte: todayEnd },
-          status: { not: SaleStatus.VOIDED }
-        },
-        paymentMethod: PaymentMethod.CASH,
-        status: 'SUCCESS'
+        cashSessionId: session.id,
+        createdAt: { gte: todayStart, lte: todayEnd },
+        status: { not: SaleStatus.VOIDED }
       },
-      _sum: { amount: true }
+      select: {
+        grandTotal: true,
+        changeAmount: true,
+        payments: {
+          where: { status: 'SUCCESS' },
+          select: { paymentMethod: true, amount: true }
+        }
+      }
     });
-    const totalCashSales = Number(cashPayments._sum.amount || 0);
 
-    const cardPayments = await this.prisma.payment.aggregate({
-      where: {
-        sale: {
-          cashSessionId: session.id,
-          createdAt: { gte: todayStart, lte: todayEnd },
-          status: { not: SaleStatus.VOIDED }
-        },
-        paymentMethod: { in: [PaymentMethod.CREDIT_CARD, PaymentMethod.DEBIT_CARD] },
-        status: 'SUCCESS'
-      },
-      _sum: { amount: true }
-    });
-    const totalCardSales = Number(cardPayments._sum.amount || 0);
+    let totalCashSales = 0;
+    let totalCardSales = 0;
+    let totalBankSales = 0;
 
-    const bankPayments = await this.prisma.payment.aggregate({
-      where: {
-        sale: {
-          cashSessionId: session.id,
-          createdAt: { gte: todayStart, lte: todayEnd },
-          status: { not: SaleStatus.VOIDED }
-        },
-        paymentMethod: { in: [PaymentMethod.BANK_TRANSFER, PaymentMethod.LANKAPAY_QR] },
-        status: 'SUCCESS'
-      },
-      _sum: { amount: true }
-    });
-    const totalBankSales = Number(bankPayments._sum.amount || 0);
+    for (const sale of sales) {
+      let saleCashRaw = 0;
+      for (const p of sale.payments) {
+        const amt = Number(p.amount || 0);
+        if (p.paymentMethod === PaymentMethod.CASH) {
+          saleCashRaw += amt;
+        } else if (
+          p.paymentMethod === PaymentMethod.CREDIT_CARD ||
+          p.paymentMethod === PaymentMethod.DEBIT_CARD
+        ) {
+          totalCardSales += amt;
+        } else if (
+          p.paymentMethod === PaymentMethod.BANK_TRANSFER ||
+          p.paymentMethod === PaymentMethod.LANKAPAY_QR
+        ) {
+          totalBankSales += amt;
+        }
+      }
+      if (saleCashRaw > 0) {
+        const change = Number(sale.changeAmount || 0);
+        const netCash = saleCashRaw > Number(sale.grandTotal) ? Math.max(0, saleCashRaw - change) : saleCashRaw;
+        totalCashSales += netCash;
+      }
+    }
 
     const cashRefunds = await this.prisma.salesReturn.aggregate({
       where: {
-        sale: {
-          cashSessionId: session.id,
-          createdAt: { gte: todayStart, lte: todayEnd }
-        },
-        refundMethod: 'CASH'
+        refundMethod: 'CASH',
+        OR: [
+          {
+            sale: {
+              cashSessionId: session.id,
+              createdAt: { gte: todayStart, lte: todayEnd },
+              status: { not: SaleStatus.VOIDED }
+            }
+          },
+          {
+            processedBy: session.userId,
+            createdAt: { gte: session.openedAt, lte: todayEnd },
+            sale: {
+              cashSessionId: { not: session.id },
+              status: { not: SaleStatus.VOIDED }
+            }
+          }
+        ]
       },
       _sum: { refundTotal: true }
     });
@@ -235,7 +250,7 @@ export class CashSessionsService {
     const totalExpenses = Number(expensesSum._sum.amount || 0);
 
     const currentDrawerCash = Number(session.openingFloat) + totalCashSales - totalCashRefunds - totalExpenses;
-    const totalSales = totalCashSales + totalCardSales + totalBankSales;
+    const totalSales = sales.reduce((sum, s) => sum + Number(s.grandTotal || 0), 0);
 
     return {
       ...session,
@@ -250,13 +265,22 @@ export class CashSessionsService {
   }
 
   async recordCashDrop(userId: string, amount: number, notes?: string) {
-    const userBigInt = BigInt(userId);
+    const userBigInt = parseBigInt(userId, 'User ID');
+    const dropAmt = Number(amount);
+    if (!Number.isFinite(dropAmt) || dropAmt <= 0) {
+      throw new BadRequestException('Cash drop amount must be greater than 0.');
+    }
 
-    const session = await this.prisma.cashSession.findFirst({
-      where: { userId: userBigInt, status: SessionStatus.OPEN }
-    });
-    if (!session) {
-      throw new NotFoundException('No active open cash session found.');
+    await this.autoCloseExpiredSessions(userBigInt);
+
+    const summary = await this.getActiveSession(userId);
+    if (!summary) {
+      throw new NotFoundException('No active open cash session found for today.');
+    }
+    if (dropAmt > Number(summary.currentDrawerCash || 0) + 0.01) {
+      throw new BadRequestException(
+        `Cash drop amount (${dropAmt.toFixed(2)}) exceeds available drawer cash (${Number(summary.currentDrawerCash || 0).toFixed(2)}).`
+      );
     }
 
     // Ensure category exists
@@ -272,8 +296,8 @@ export class CashSessionsService {
     const dropExpense = await this.prisma.expense.create({
       data: {
         categoryId: category.id,
-        cashSessionId: session.id,
-        amount: amount,
+        cashSessionId: summary.id,
+        amount: dropAmt,
         description: `Mid-day Cash Drop (Transfer to Safe): ${notes || 'Standard Drop'}`,
         createdBy: userBigInt,
         expenseDate: new Date()
@@ -289,7 +313,7 @@ export class CashSessionsService {
   }
 
   async closeSession(userId: string, dto: CloseSessionDto) {
-    const userBigInt = BigInt(userId);
+    const userBigInt = parseBigInt(userId, 'User ID');
 
     const session = await this.prisma.cashSession.findFirst({
       where: { userId: userBigInt, status: SessionStatus.OPEN }
@@ -298,22 +322,52 @@ export class CashSessionsService {
       throw new NotFoundException('No active open cash session found for this cashier.');
     }
 
-    // 1. Calculate Total Cash Inflows from Sales
-    const cashPayments = await this.prisma.payment.aggregate({
+    // 1. Calculate Total Cash Inflows from Sales (excluding VOIDED sales and deducting change)
+    const sales = await this.prisma.sale.findMany({
       where: {
-        sale: { cashSessionId: session.id },
-        paymentMethod: PaymentMethod.CASH,
-        status: 'SUCCESS'
+        cashSessionId: session.id,
+        status: { not: SaleStatus.VOIDED }
       },
-      _sum: { amount: true }
+      select: {
+        grandTotal: true,
+        changeAmount: true,
+        payments: {
+          where: { paymentMethod: PaymentMethod.CASH, status: 'SUCCESS' },
+          select: { amount: true }
+        }
+      }
     });
-    const totalCashSales = Number(cashPayments._sum.amount || 0);
 
-    // 2. Calculate Cash Refunds Disbursed
+    let totalCashSales = 0;
+    for (const sale of sales) {
+      const rawCashSum = sale.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+      if (rawCashSum > 0) {
+        const change = Number(sale.changeAmount || 0);
+        const netCash = rawCashSum > Number(sale.grandTotal) ? Math.max(0, rawCashSum - change) : rawCashSum;
+        totalCashSales += netCash;
+      }
+    }
+
+    // 2. Calculate Cash Refunds Disbursed (including cross-day returns disbursed during this session)
     const cashRefunds = await this.prisma.salesReturn.aggregate({
       where: {
-        sale: { cashSessionId: session.id },
-        refundMethod: 'CASH'
+        refundMethod: 'CASH',
+        OR: [
+          {
+            sale: {
+              cashSessionId: session.id,
+              status: { not: SaleStatus.VOIDED }
+            }
+          },
+          {
+            processedBy: session.userId,
+            createdAt: { gte: session.openedAt },
+            sale: {
+              cashSessionId: { not: session.id },
+              status: { not: SaleStatus.VOIDED }
+            }
+          }
+        ]
       },
       _sum: { refundTotal: true }
     });
@@ -346,8 +400,8 @@ export class CashSessionsService {
     });
   }
 
-  async findAll(page = 1, limit = 20) {
-    const skip = (page - 1) * limit;
+  async findAll(rawPage = 1, rawLimit = 20) {
+    const { page, limit, skip } = normalizePagination(rawPage, rawLimit, 20, 200);
     const [items, total] = await Promise.all([
       this.prisma.cashSession.findMany({
         skip,
@@ -359,6 +413,7 @@ export class CashSessionsService {
             select: {
               status: true,
               grandTotal: true,
+              changeAmount: true,
               payments: {
                 where: { status: 'SUCCESS' },
                 select: { paymentMethod: true, amount: true }
@@ -380,11 +435,17 @@ export class CashSessionsService {
       for (const sale of s.sales || []) {
         if (sale.status === 'VOIDED') continue;
         grossTotal += Number(sale.grandTotal || 0);
+        let saleCashRaw = 0;
         for (const p of sale.payments || []) {
           const amt = Number(p.amount || 0);
-          if (p.paymentMethod === 'CASH') cashTotal += amt;
+          if (p.paymentMethod === 'CASH') saleCashRaw += amt;
           else if (p.paymentMethod === 'CREDIT_CARD' || p.paymentMethod === 'DEBIT_CARD') cardTotal += amt;
           else if (p.paymentMethod === 'BANK_TRANSFER' || p.paymentMethod === 'LANKAPAY_QR') bankTotal += amt;
+        }
+        if (saleCashRaw > 0) {
+          const change = Number(sale.changeAmount || 0);
+          const netCash = saleCashRaw > Number(sale.grandTotal) ? Math.max(0, saleCashRaw - change) : saleCashRaw;
+          cashTotal += netCash;
         }
       }
 

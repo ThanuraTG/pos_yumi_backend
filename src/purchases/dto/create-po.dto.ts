@@ -1,14 +1,15 @@
-import {
-  IsNotEmpty,
-  IsString,
-  IsArray,
-  ValidateNested,
-  IsNumber,
-  Min,
-  IsDateString,
-  IsOptional
-} from 'class-validator';
 import { Type } from 'class-transformer';
+import {
+  IsArray,
+  IsDateString,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Min,
+  ValidateNested,
+  ArrayMinSize
+} from 'class-validator';
 
 export class PoItemInputDto {
   @IsNotEmpty()
@@ -41,6 +42,10 @@ export class PoItemInputDto {
 }
 
 export class CreatePurchaseOrderDto {
+  @IsOptional()
+  @IsString()
+  draftId?: string;
+
   @IsNotEmpty()
   @IsString()
   supplierId: string;
@@ -55,8 +60,11 @@ export class CreatePurchaseOrderDto {
 
   @IsNotEmpty()
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => PoItemInputDto)
   items: PoItemInputDto[];
 }
+
+export { SavePurchaseOrderDraftDto } from './save-draft.dto';
 

@@ -65,10 +65,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           ];
           const schemaPath = candidates.find((p) => existsSync(p));
           const schemaFlag = schemaPath ? `--schema="${schemaPath}"` : '';
+          const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 
-          execSync(`npx prisma db push ${schemaFlag} --accept-data-loss --skip-generate`, {
+          execSync(`${npxCmd} prisma db push ${schemaFlag} --skip-generate`, {
             stdio: 'inherit',
-            env: process.env
+            env: process.env,
+            shell: true as any
           });
           this.logger.log('Database schema synchronized successfully via auto-sync.');
         } catch (execErr: any) {
@@ -118,8 +120,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         }
 
         // Create Default Administrator
-        const defaultUsername = process.env.DEMO_ADMIN_USERNAME || 'admin';
-        const defaultPassword = process.env.DEMO_ADMIN_PASSWORD || 'Admin@123456';
+        const defaultUsername = process.env.DEFAULT_ADMIN_USERNAME || process.env.DEMO_ADMIN_USERNAME || 'admin';
+        const defaultPassword = process.env.DEFAULT_ADMIN_PASSWORD || process.env.DEMO_ADMIN_PASSWORD || 'Admin@123456';
         const defaultEmail = process.env.DEFAULT_ADMIN_EMAIL || 'admin@pharmasys.lk';
         const passwordHash = await argon2.hash(defaultPassword);
 
@@ -138,7 +140,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           }
         });
 
-        this.logger.log(`Default Administrator initialized! Username: "${defaultUsername}", Password: "${defaultPassword}"`);
+        this.logger.log(`Default Administrator initialized! Username: "${defaultUsername}"`);
       }
     } catch (err: any) {
       this.logger.warn(`Default admin user check notice: ${err.message}`);

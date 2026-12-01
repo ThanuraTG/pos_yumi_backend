@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { CreateExpenseDto, CreateExpenseCategoryDto } from './dto/create-expense.dto';
 import { Prisma } from '@prisma/client';
+import { parseBigInt } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class ExpensesService {
@@ -9,12 +10,12 @@ export class ExpensesService {
 
   async findAll(dateFrom?: string, dateTo?: string, categoryId?: string) {
     const where: Prisma.ExpenseWhereInput = {
-      ...(categoryId ? { categoryId: BigInt(categoryId) } : {}),
+      ...(categoryId ? { categoryId: parseBigInt(categoryId, 'Category ID') } : {}),
       ...(dateFrom || dateTo
         ? {
             expenseDate: {
-              ...(dateFrom ? { gte: new Date(dateFrom) } : {}),
-              ...(dateTo ? { lte: new Date(dateTo) } : {})
+              ...(dateFrom && !isNaN(new Date(dateFrom).getTime()) ? { gte: new Date(dateFrom) } : {}),
+              ...(dateTo && !isNaN(new Date(dateTo).getTime()) ? { lte: new Date(dateTo) } : {})
             }
           }
         : {})
@@ -55,20 +56,37 @@ export class ExpensesService {
   }
 
   async create(userId: string, dto: CreateExpenseDto) {
+    const catId = parseBigInt(dto.categoryId, 'Category ID');
+    const uId = parseBigInt(userId, 'User ID');
+
     const category = await this.prisma.expenseCategory.findUnique({
-      where: { id: BigInt(dto.categoryId) }
+      where: { id: catId }
     });
     if (!category) throw new NotFoundException(`Expense Category ${dto.categoryId} not found`);
 
+    const parsedDate = new Date(dto.expenseDate);
+    if (isNaN(parsedDate.getTime())) {
+      throw new BadRequestException(`Invalid expenseDate: '${dto.expenseDate}' is not a valid date string`);
+    }
+
+    let parsedCashSessionId: bigint | null = null;
+    if (dto.cashSessionId) {
+      parsedCashSessionId = parseBigInt(dto.cashSessionId, 'Cash Session ID');
+      const session = await this.prisma.cashSession.findUnique({ where: { id: parsedCashSessionId } });
+      if (!session) {
+        throw new NotFoundException(`Cash session ${dto.cashSessionId} not found`);
+      }
+    }
+
     const expense = await this.prisma.expense.create({
       data: {
-        categoryId: BigInt(dto.categoryId),
+        categoryId: catId,
         amount: new Prisma.Decimal(dto.amount),
         description: dto.description,
-        expenseDate: new Date(dto.expenseDate),
+        expenseDate: parsedDate,
         voucherAttachmentUrl: dto.voucherAttachmentUrl,
-        cashSessionId: dto.cashSessionId ? BigInt(dto.cashSessionId) : null,
-        createdBy: BigInt(userId)
+        cashSessionId: parsedCashSessionId,
+        createdBy: uId
       },
       include: {
         category: true
@@ -82,8 +100,25 @@ export class ExpensesService {
   }
 
   async delete(id: string) {
+    const expenseId = parseBigInt(id, 'Expense ID');
+    const existing = await this.prisma.expense.findUnique({
+      where: { id: expenseId },
+      include: {
+        category: true,
+        cashSession: { select: { status: true } }
+      }
+    });
+    if (!existing) {
+      throw new NotFoundException(`Expense with ID ${id} not found`);
+    }
+    if (existing.category?.name === 'CASH_DROP') {
+      throw new BadRequestException('Cannot delete an automated safe cash drop record');
+    }
+    if (existing.cashSession?.status === 'CLOSED') {
+      throw new BadRequestException('Cannot delete an expense tied to a closed cash session');
+    }
     return await this.prisma.expense.delete({
-      where: { id: BigInt(id) }
+      where: { id: expenseId }
     });
   }
 }

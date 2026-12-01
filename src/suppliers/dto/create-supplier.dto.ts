@@ -1,4 +1,5 @@
 import { IsString, IsNotEmpty, IsOptional, IsEmail, IsNumber, Min, IsEnum } from 'class-validator';
+import { PartialType } from '@nestjs/swagger';
 import { SupplierPayMethod } from '@prisma/client';
 
 export class CreateSupplierDto {
@@ -48,3 +49,5 @@ export class RecordSupplierPaymentDto {
   @IsOptional()
   notes?: string;
 }
+
+export class UpdateSupplierDto extends PartialType(CreateSupplierDto) {}

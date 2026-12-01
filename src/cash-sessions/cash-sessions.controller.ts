@@ -2,6 +2,7 @@ import { Controller, Post, Body, Get, Query, UseGuards } from '@nestjs/common';
 import { CashSessionsService } from './cash-sessions.service';
 import { OpenSessionDto } from './dto/open-session.dto';
 import { CloseSessionDto } from './dto/close-session.dto';
+import { CashDropDto } from './dto/cash-drop.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -28,10 +29,10 @@ export class CashSessionsController {
   }
 
   @Post('drop')
-  @RequirePermissions('cash_register.open_close')
+  @RequirePermissions('cash_register.record_drop')
   async recordCashDrop(
     @CurrentUser('sub') userId: string,
-    @Body() body: { amount: number; notes?: string }
+    @Body() body: CashDropDto
   ) {
     return await this.cashSessionsService.recordCashDrop(userId, Number(body.amount), body.notes);
   }
