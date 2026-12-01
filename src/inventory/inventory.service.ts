@@ -1,15 +1,22 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { AdjustmentStatus, MovementType } from '@prisma/client';
+import { generateRefCode } from '../common/utils/code-generator.util';
+import { parseBigInt, normalizePagination } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class InventoryService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getOverview() {
+    const now = new Date();
     const [batches, medicinesCount, movementsCount] = await Promise.all([
       this.prisma.medicineBatch.findMany({
-        where: { status: 'ACTIVE', quantityOnHand: { gt: 0 } },
+        where: {
+          status: { in: ['ACTIVE', 'NEAR_EXPIRY'] },
+          quantityOnHand: { gt: 0 },
+          expiryDate: { gt: now }
+        },
         select: { costPrice: true, sellingPrice: true, quantityOnHand: true, expiryDate: true }
       }),
       this.prisma.medicine.count({ where: { isActive: true, deletedAt: null } }),
@@ -19,7 +26,6 @@ export class InventoryService {
     let totalValuationAtCost = 0;
     let totalValuationAtRetail = 0;
     let totalUnitsOnHand = 0;
-    const now = new Date();
     const sixtyDays = new Date();
     sixtyDays.setDate(sixtyDays.getDate() + 60);
     let nearExpiryBatches = 0;
@@ -47,10 +53,10 @@ export class InventoryService {
     };
   }
 
-  async getMovements(page = 1, limit = 50, batchId?: string, movementType?: MovementType) {
-    const skip = (page - 1) * limit;
+  async getMovements(rawPage = 1, rawLimit = 50, batchId?: string, movementType?: MovementType) {
+    const { page, limit, skip } = normalizePagination(rawPage, rawLimit, 50, 200);
     const where: any = {};
-    if (batchId) where.batchId = BigInt(batchId);
+    if (batchId) where.batchId = parseBigInt(batchId, 'Batch ID');
     if (movementType) where.movementType = movementType;
 
     const [items, total] = await Promise.all([
@@ -76,15 +82,15 @@ export class InventoryService {
   }
 
   async createAdjustment(userId: string, data: { reason: any; notes?: string; items: Array<{ batchId: string; physicalQuantity: number }> }) {
-    const userBigInt = BigInt(userId);
+    const userBigInt = parseBigInt(userId, 'User ID');
 
     return await this.prisma.$transaction(async (tx) => {
-      const adjustmentNumber = `ADJ-${Date.now()}`;
-      const itemsToCreate = [];
+      const adjustmentNumber = generateRefCode('ADJ');
+      const itemsToCreate: any[] = [];
 
       for (const item of data.items) {
         const batch = await tx.medicineBatch.findUnique({
-          where: { id: BigInt(item.batchId) }
+          where: { id: parseBigInt(item.batchId, 'Batch ID') }
         });
         if (!batch) throw new NotFoundException(`Batch ${item.batchId} not found`);
 
@@ -117,16 +123,40 @@ export class InventoryService {
   }
 
   async approveAdjustment(adjustmentId: string, approverId: string) {
-    const approverBigInt = BigInt(approverId);
+    const approverBigInt = parseBigInt(approverId, 'Approver ID');
+    const parsedAdjustmentId = parseBigInt(adjustmentId, 'Adjustment ID');
 
     return await this.prisma.$transaction(async (tx) => {
       const adj = await tx.stockAdjustment.findUnique({
-        where: { id: BigInt(adjustmentId) },
+        where: { id: parsedAdjustmentId },
         include: { items: true }
       });
       if (!adj) throw new NotFoundException('Adjustment not found');
+      if (adj.status !== AdjustmentStatus.PENDING) {
+        throw new BadRequestException(`Cannot approve an adjustment that is already ${adj.status}`);
+      }
+
+      const claimed = await tx.stockAdjustment.updateMany({
+        where: { id: adj.id, status: AdjustmentStatus.PENDING },
+        data: {
+          status: AdjustmentStatus.APPROVED,
+          approvedBy: approverBigInt
+        }
+      });
+      if (claimed.count === 0) {
+        throw new BadRequestException('Adjustment has already been processed');
+      }
 
       for (const item of adj.items) {
+        const currentBatch = await tx.medicineBatch.findUnique({
+          where: { id: item.batchId }
+        });
+        if (!currentBatch) {
+          throw new NotFoundException(`Batch ${item.batchId} not found`);
+        }
+        const liveSystemQty = Number(currentBatch.quantityOnHand);
+        const liveVariance = Number(item.physicalQuantity) - liveSystemQty;
+
         // Update batch to physical quantity
         const updatedBatch = await tx.medicineBatch.update({
           where: { id: item.batchId },
@@ -141,12 +171,12 @@ export class InventoryService {
           mType = MovementType.ADJUSTMENT_LOST;
         }
 
-        // Append movement ledger
+        // Append movement ledger using live delta at approval time
         await tx.stockMovement.create({
           data: {
             batchId: item.batchId,
             movementType: mType,
-            quantityDelta: item.variance,
+            quantityDelta: liveVariance,
             balanceAfter: updatedBatch.quantityOnHand,
             referenceType: 'STOCK_ADJUSTMENT',
             referenceId: adj.id,
@@ -156,12 +186,8 @@ export class InventoryService {
         });
       }
 
-      return await tx.stockAdjustment.update({
-        where: { id: adj.id },
-        data: {
-          status: AdjustmentStatus.APPROVED,
-          approvedBy: approverBigInt
-        }
+      return await tx.stockAdjustment.findUnique({
+        where: { id: adj.id }
       });
     });
   }

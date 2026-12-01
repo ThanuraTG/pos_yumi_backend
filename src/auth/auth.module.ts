@@ -12,12 +12,18 @@ import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
       global: true,
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_ACCESS_SECRET') || 'default_access_secret',
-        signOptions: {
-          expiresIn: configService.get<string>('JWT_ACCESS_EXPIRATION') || '12h'
+      useFactory: (configService: ConfigService) => {
+        const secret = configService.get<string>('JWT_ACCESS_SECRET');
+        if (!secret) {
+          throw new Error('FATAL SECURITY ERROR: JWT_ACCESS_SECRET environment variable is missing');
         }
-      })
+        return {
+          secret,
+          signOptions: {
+            expiresIn: configService.get<string>('JWT_ACCESS_EXPIRATION') || '12h'
+          }
+        };
+      }
     })
   ],
   controllers: [AuthController],

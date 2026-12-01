@@ -10,7 +10,14 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { MedicinesService } from './medicines.service';
-import { CreateMedicineDto } from './dto/create-medicine.dto';
+import { CreateMedicineDto, UpdateMedicineDto } from './dto/create-medicine.dto';
+import {
+  CreateGenericDto,
+  UpdateGenericDto,
+  CreateManufacturerDto,
+  UpdateManufacturerDto,
+  BulkImportDto
+} from './dto/meta.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -88,7 +95,7 @@ export class MedicinesController {
 
   @Post('meta/generics')
   @RequirePermissions('medicines.create')
-  async createGeneric(@Body() body: { name: string; therapeuticClass?: string; notes?: string }) {
+  async createGeneric(@Body() body: CreateGenericDto) {
     return await this.medicinesService.createGeneric(body);
   }
 
@@ -96,7 +103,7 @@ export class MedicinesController {
   @RequirePermissions('medicines.edit')
   async updateGeneric(
     @Param('id') id: string,
-    @Body() body: Partial<{ name: string; therapeuticClass?: string; notes?: string }>
+    @Body() body: UpdateGenericDto
   ) {
     return await this.medicinesService.updateGeneric(id, body);
   }
@@ -115,7 +122,7 @@ export class MedicinesController {
 
   @Post('meta/manufacturers')
   @RequirePermissions('medicines.create')
-  async createManufacturer(@Body() body: { name: string; country?: string; contactPhone?: string }) {
+  async createManufacturer(@Body() body: CreateManufacturerDto) {
     return await this.medicinesService.createManufacturer(body);
   }
 
@@ -123,7 +130,7 @@ export class MedicinesController {
   @RequirePermissions('medicines.edit')
   async updateManufacturer(
     @Param('id') id: string,
-    @Body() body: Partial<{ name: string; country?: string; contactPhone?: string; isActive?: boolean }>
+    @Body() body: UpdateManufacturerDto
   ) {
     return await this.medicinesService.updateManufacturer(id, body);
   }
@@ -148,7 +155,7 @@ export class MedicinesController {
 
   @Post('bulk-import')
   @RequirePermissions('medicines.create')
-  async bulkImport(@Body() body: { items: any[] }, @CurrentUser('id') userId?: string) {
+  async bulkImport(@Body() body: BulkImportDto, @CurrentUser('sub') userId?: string) {
     return await this.medicinesService.bulkImport(body.items, userId);
   }
 
@@ -172,7 +179,7 @@ export class MedicinesController {
 
   @Post()
   @RequirePermissions('medicines.create')
-  async create(@Body() dto: CreateMedicineDto, @CurrentUser('id') userId?: string) {
+  async create(@Body() dto: CreateMedicineDto, @CurrentUser('sub') userId?: string) {
     return await this.medicinesService.create(dto, userId);
   }
 
@@ -180,21 +187,21 @@ export class MedicinesController {
   @RequirePermissions('medicines.edit')
   async update(
     @Param('id') id: string,
-    @Body() dto: Partial<CreateMedicineDto>,
-    @CurrentUser('id') userId?: string
+    @Body() dto: UpdateMedicineDto,
+    @CurrentUser('sub') userId?: string
   ) {
     return await this.medicinesService.update(id, dto, userId);
   }
 
   @Patch(':id/toggle-active')
   @RequirePermissions('medicines.edit')
-  async toggleActive(@Param('id') id: string, @CurrentUser('id') userId?: string) {
+  async toggleActive(@Param('id') id: string, @CurrentUser('sub') userId?: string) {
     return await this.medicinesService.toggleActive(id, userId);
   }
 
   @Delete(':id')
   @RequirePermissions('medicines.delete')
-  async remove(@Param('id') id: string, @CurrentUser('id') userId?: string) {
+  async remove(@Param('id') id: string, @CurrentUser('sub') userId?: string) {
     return await this.medicinesService.softDelete(id, userId);
   }
 }

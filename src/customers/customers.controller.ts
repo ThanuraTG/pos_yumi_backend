@@ -13,10 +13,17 @@ import {
 } from '@nestjs/common';
 import { CustomersService } from './customers.service';
 import { SelfRegisterCustomerDto } from './dto/self-register.dto';
+import { CreateCustomerDto } from './dto/create-customer.dto';
+import { UpdateCustomerDto } from './dto/update-customer.dto';
+import { SettleCreditDto } from './dto/settle-credit.dto';
+import { CreatePatientDto, UpdatePatientDto } from './dto/patient.dto';
+import { UpdateConsentDto } from './dto/consent.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Public } from '../common/decorators/public.decorator';
+import { Throttle } from '@nestjs/throttler';
 
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('customers')
@@ -29,6 +36,7 @@ export class CustomersController {
    */
   @Public()
   @Post('self-register')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   async selfRegister(@Body() dto: SelfRegisterCustomerDto) {
     return await this.customersService.selfRegister(dto);
@@ -84,29 +92,7 @@ export class CustomersController {
 
   @Post()
   @RequirePermissions('customers.manage')
-  async create(
-    @Body()
-    body: {
-      name: string;
-      phone: string;
-      email?: string;
-      address?: string;
-      whatsappConsent?: boolean;
-      allergies?: string;
-      chronicConditions?: string;
-      creditLimit?: number;
-      age?: number;
-      gender?: any;
-      birthday?: string;
-      hasWhatsapp?: boolean;
-      whatsappNumber?: string;
-      district?: string;
-      city?: string;
-      familyMemberName?: string;
-      familyMemberPhone?: string;
-      medicineReminderConsent?: boolean;
-    }
-  ) {
+  async create(@Body() body: CreateCustomerDto) {
     return await this.customersService.create(body);
   }
 
@@ -114,24 +100,7 @@ export class CustomersController {
   @RequirePermissions('customers.manage')
   async update(
     @Param('id') id: string,
-    @Body()
-    body: {
-      name?: string;
-      phone?: string;
-      email?: string;
-      address?: string;
-      district?: string;
-      city?: string;
-      gender?: any;
-      birthday?: string;
-      hasWhatsapp?: boolean;
-      whatsappNumber?: string;
-      whatsappConsent?: boolean;
-      medicineReminderConsent?: boolean;
-      familyMemberName?: string;
-      familyMemberPhone?: string;
-      status?: any;
-    }
+    @Body() body: UpdateCustomerDto
   ) {
     return await this.customersService.update(id, body);
   }
@@ -146,23 +115,17 @@ export class CustomersController {
   @RequirePermissions('customers.manage')
   async settleCredit(
     @Param('id') id: string,
-    @Body() body: { amount: number; paymentMethod?: string; notes?: string }
+    @Body() body: SettleCreditDto,
+    @CurrentUser('sub') userId: string
   ) {
-    return await this.customersService.settleCredit(id, body.amount);
+    return await this.customersService.settleCredit(id, body.amount, body.paymentMethod, body.notes, userId);
   }
 
   @Post(':id/patients')
   @RequirePermissions('customers.manage')
   async addPatient(
     @Param('id') id: string,
-    @Body()
-    body: {
-      fullName: string;
-      age?: number;
-      gender?: any;
-      knownAllergies?: string;
-      chronicConditions?: string;
-    }
+    @Body() body: CreatePatientDto
   ) {
     return await this.customersService.addPatient(id, body);
   }
@@ -171,14 +134,7 @@ export class CustomersController {
   @RequirePermissions('customers.manage')
   async updatePatient(
     @Param('patientId') patientId: string,
-    @Body()
-    body: {
-      fullName?: string;
-      age?: number;
-      gender?: any;
-      knownAllergies?: string;
-      chronicConditions?: string;
-    }
+    @Body() body: UpdatePatientDto
   ) {
     return await this.customersService.updatePatient(patientId, body);
   }
@@ -191,7 +147,7 @@ export class CustomersController {
 
   @Patch(':id/consent')
   @RequirePermissions('customers.manage')
-  async updateConsent(@Param('id') id: string, @Body('consent') consent: boolean) {
-    return await this.customersService.updateConsent(id, consent);
+  async updateConsent(@Param('id') id: string, @Body() body: UpdateConsentDto) {
+    return await this.customersService.updateConsent(id, body.consent);
   }
 }

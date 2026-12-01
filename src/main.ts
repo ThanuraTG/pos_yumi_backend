@@ -22,7 +22,12 @@ async function bootstrap() {
   app.use(cookieParser());
 
   // High-capacity payload parser for high-res prescription scans & camera captures
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({
+    limit: '50mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    }
+  }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
   // Global Prefix (exclude root status and docs)
@@ -31,17 +36,16 @@ async function bootstrap() {
     exclude: ['/', 'favicon.ico']
   });
 
-  // Static directory for uploaded prescription scans and documents
+  // Prescription scans are served through authenticated PrescriptionsController endpoint (not unauthenticated public static files)
   const uploadsDir = join(process.cwd(), 'uploads');
   if (!existsSync(uploadsDir)) {
     mkdirSync(uploadsDir, { recursive: true });
   }
-  app.use('/uploads', express.static(uploadsDir));
 
   // CORS Configuration
   const allowedOrigins = (process.env.CORS_ORIGIN || 'http://localhost:5173,http://localhost:3000')
     .split(',')
-    .map((o) => o.trim());
+    .map((o) => o.trim().replace(/\/+$/, ''));
 
   app.enableCors({
     origin: allowedOrigins,
@@ -64,16 +68,18 @@ async function bootstrap() {
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new TransformInterceptor());
 
-  // Swagger API Documentation Setup
+  // Swagger API Documentation Setup (Disabled in production)
   const swaggerPath = process.env.SWAGGER_PATH || 'docs';
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle(process.env.SWAGGER_TITLE || `${appName} Pharmacy Management REST API`)
-    .setDescription(process.env.SWAGGER_DESCRIPTION || 'Complete Pharmacy POS, FEFO Batch Inventory, GRN Procurement, and Shift Management REST API')
-    .setVersion(process.env.APP_VERSION || '1.0.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup(swaggerPath, app, document);
+  if (process.env.NODE_ENV !== 'production') {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle(process.env.SWAGGER_TITLE || `${appName} Pharmacy Management REST API`)
+      .setDescription(process.env.SWAGGER_DESCRIPTION || 'Complete Pharmacy POS, FEFO Batch Inventory, GRN Procurement, and Shift Management REST API')
+      .setVersion(process.env.APP_VERSION || '1.0.0')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup(swaggerPath, app, document);
+  }
 
   // Serve Frontend Single Page Application (SPA) on root and all client routes
   const frontendDist = process.env.FRONTEND_DIST_PATH || join(__dirname, '../../frontend/dist');

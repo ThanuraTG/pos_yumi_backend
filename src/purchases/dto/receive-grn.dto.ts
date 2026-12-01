@@ -6,9 +6,12 @@ import {
   IsNumber,
   Min,
   IsDateString,
-  IsOptional
+  IsOptional,
+  IsEnum,
+  ArrayMinSize
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { SupplierPayMethod } from '@prisma/client';
 
 export class GrnItemInputDto {
   @IsNotEmpty()
@@ -50,6 +53,10 @@ export class GrnItemInputDto {
 }
 
 export class ReceiveGoodsDto {
+  @IsOptional()
+  @IsString()
+  draftId?: string;
+
   @IsNotEmpty()
   @IsString()
   supplierId: string;
@@ -82,8 +89,8 @@ export class ReceiveGoodsDto {
   amountPaid?: number;
 
   @IsOptional()
-  @IsString()
-  paymentMethod?: string;
+  @IsEnum(SupplierPayMethod)
+  paymentMethod?: SupplierPayMethod;
 
   @IsOptional()
   @IsString()
@@ -95,8 +102,12 @@ export class ReceiveGoodsDto {
 
   @IsNotEmpty()
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => GrnItemInputDto)
   items: GrnItemInputDto[];
 }
+
+export { SaveGrnDraftDto, GrnDraftItemInputDto } from './save-grn-draft.dto';
+
 

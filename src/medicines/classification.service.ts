@@ -7,6 +7,7 @@ import {
 import { PrismaService } from '../database/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { Prisma } from '@prisma/client';
+import { parseBigInt } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class ClassificationService {
@@ -56,7 +57,7 @@ export class ClassificationService {
 
   async getCategoryById(id: string) {
     const category = await this.prisma.category.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Category ID') },
       include: {
         subCategories: true,
         _count: {
@@ -120,7 +121,7 @@ export class ClassificationService {
     data: { name?: string; description?: string; imageUrl?: string; isActive?: boolean },
     userId?: string
   ) {
-    const cat = await this.prisma.category.findUnique({ where: { id: BigInt(id) } });
+    const cat = await this.prisma.category.findUnique({ where: { id: parseBigInt(id, 'Category ID') } });
     if (!cat) throw new NotFoundException(`Category not found`);
 
     if (data.name && data.name.trim() !== cat.name) {
@@ -155,7 +156,7 @@ export class ClassificationService {
   }
 
   async toggleCategoryActive(id: string, userId?: string) {
-    const cat = await this.prisma.category.findUnique({ where: { id: BigInt(id) } });
+    const cat = await this.prisma.category.findUnique({ where: { id: parseBigInt(id, 'Category ID') } });
     if (!cat) throw new NotFoundException(`Category not found`);
 
     const updated = await this.prisma.category.update({
@@ -176,7 +177,7 @@ export class ClassificationService {
 
   async deleteCategory(id: string, userId?: string) {
     const cat = await this.prisma.category.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Category ID') },
       include: {
         _count: {
           select: { medicines: { where: { deletedAt: null } } }
@@ -211,7 +212,7 @@ export class ClassificationService {
   async getSubcategories(categoryId?: string, search?: string, isActive?: boolean) {
     const where: Prisma.SubCategoryWhereInput = {};
     if (categoryId) {
-      where.categoryId = BigInt(categoryId);
+      where.categoryId = parseBigInt(categoryId, 'Category ID');
     }
     if (isActive !== undefined) {
       where.isActive = isActive;
@@ -255,7 +256,7 @@ export class ClassificationService {
     userId?: string
   ) {
     const category = await this.prisma.category.findUnique({
-      where: { id: BigInt(data.categoryId) }
+      where: { id: parseBigInt(data.categoryId, 'Category ID') }
     });
     if (!category) {
       throw new NotFoundException(`Parent Category with ID ${data.categoryId} not found`);
@@ -313,7 +314,7 @@ export class ClassificationService {
     data: { name?: string; description?: string; isActive?: boolean },
     userId?: string
   ) {
-    const sub = await this.prisma.subCategory.findUnique({ where: { id: BigInt(id) } });
+    const sub = await this.prisma.subCategory.findUnique({ where: { id: parseBigInt(id, 'Subcategory ID') } });
     if (!sub) throw new NotFoundException(`Subcategory not found`);
 
     if (data.name && data.name.trim() !== sub.name) {
@@ -361,7 +362,7 @@ export class ClassificationService {
   }
 
   async toggleSubcategoryActive(id: string, userId?: string) {
-    const sub = await this.prisma.subCategory.findUnique({ where: { id: BigInt(id) } });
+    const sub = await this.prisma.subCategory.findUnique({ where: { id: parseBigInt(id, 'Subcategory ID') } });
     if (!sub) throw new NotFoundException(`Subcategory not found`);
 
     const updated = await this.prisma.subCategory.update({
@@ -378,7 +379,7 @@ export class ClassificationService {
 
   async deleteSubcategory(id: string, userId?: string) {
     const sub = await this.prisma.subCategory.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Subcategory ID') },
       include: {
         _count: {
           select: { medicines: { where: { deletedAt: null } } }
@@ -481,7 +482,7 @@ export class ClassificationService {
     data: { name?: string; categoryGroup?: string; description?: string; isActive?: boolean },
     userId?: string
   ) {
-    const form = await this.prisma.dosageFormMaster.findUnique({ where: { id: BigInt(id) } });
+    const form = await this.prisma.dosageFormMaster.findUnique({ where: { id: parseBigInt(id, 'Dosage Form ID') } });
     if (!form) throw new NotFoundException(`Dosage Form not found`);
 
     if (data.name && data.name.trim() !== form.name) {
@@ -507,7 +508,7 @@ export class ClassificationService {
   }
 
   async toggleDosageFormActive(id: string, userId?: string) {
-    const form = await this.prisma.dosageFormMaster.findUnique({ where: { id: BigInt(id) } });
+    const form = await this.prisma.dosageFormMaster.findUnique({ where: { id: parseBigInt(id, 'Dosage Form ID') } });
     if (!form) throw new NotFoundException(`Dosage Form not found`);
 
     const updated = await this.prisma.dosageFormMaster.update({
@@ -520,7 +521,7 @@ export class ClassificationService {
 
   async deleteDosageForm(id: string, userId?: string) {
     const form = await this.prisma.dosageFormMaster.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Dosage Form ID') },
       include: {
         _count: {
           select: { medicines: { where: { deletedAt: null } } }
@@ -633,7 +634,7 @@ export class ClassificationService {
     },
     userId?: string
   ) {
-    const unit = await this.prisma.sellingUnit.findUnique({ where: { id: BigInt(id) } });
+    const unit = await this.prisma.sellingUnit.findUnique({ where: { id: parseBigInt(id, 'Selling Unit ID') } });
     if (!unit) throw new NotFoundException(`Selling Unit not found`);
 
     if (data.name && data.name.trim() !== unit.name) {
@@ -661,7 +662,7 @@ export class ClassificationService {
   }
 
   async toggleSellingUnitActive(id: string, userId?: string) {
-    const unit = await this.prisma.sellingUnit.findUnique({ where: { id: BigInt(id) } });
+    const unit = await this.prisma.sellingUnit.findUnique({ where: { id: parseBigInt(id, 'Selling Unit ID') } });
     if (!unit) throw new NotFoundException(`Selling Unit not found`);
 
     const updated = await this.prisma.sellingUnit.update({
@@ -674,7 +675,7 @@ export class ClassificationService {
 
   async deleteSellingUnit(id: string, userId?: string) {
     const unit = await this.prisma.sellingUnit.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Selling Unit ID') },
       include: {
         conversions: { take: 1 }
       }
@@ -757,7 +758,7 @@ export class ClassificationService {
     data: { name?: string; abbreviation?: string; description?: string; isActive?: boolean },
     userId?: string
   ) {
-    const unit = await this.prisma.purchaseUnit.findUnique({ where: { id: BigInt(id) } });
+    const unit = await this.prisma.purchaseUnit.findUnique({ where: { id: parseBigInt(id, 'Purchase Unit ID') } });
     if (!unit) throw new NotFoundException(`Purchase Unit not found`);
 
     if (data.name && data.name.trim() !== unit.name) {
@@ -783,7 +784,7 @@ export class ClassificationService {
   }
 
   async togglePurchaseUnitActive(id: string, userId?: string) {
-    const unit = await this.prisma.purchaseUnit.findUnique({ where: { id: BigInt(id) } });
+    const unit = await this.prisma.purchaseUnit.findUnique({ where: { id: parseBigInt(id, 'Purchase Unit ID') } });
     if (!unit) throw new NotFoundException(`Purchase Unit not found`);
 
     const updated = await this.prisma.purchaseUnit.update({
@@ -796,7 +797,7 @@ export class ClassificationService {
 
   async deletePurchaseUnit(id: string, userId?: string) {
     const unit = await this.prisma.purchaseUnit.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: parseBigInt(id, 'Purchase Unit ID') },
       include: {
         conversions: { take: 1 }
       }
@@ -819,7 +820,7 @@ export class ClassificationService {
 
   async getMedicinePackaging(medicineId: string) {
     const packagings = await this.prisma.medicinePackaging.findMany({
-      where: { medicineId: BigInt(medicineId) },
+      where: { medicineId: parseBigInt(medicineId, 'Medicine ID') },
       include: {
         purchaseUnit: true,
         sellingUnit: true
@@ -853,7 +854,7 @@ export class ClassificationService {
       throw new BadRequestException('Conversion factor must be greater than zero');
     }
 
-    const med = await this.prisma.medicine.findUnique({ where: { id: BigInt(medicineId) } });
+    const med = await this.prisma.medicine.findUnique({ where: { id: parseBigInt(medicineId, 'Medicine ID') } });
     if (!med) throw new NotFoundException('Medicine not found');
 
     // Find purchase unit and selling unit records if matching
@@ -899,8 +900,15 @@ export class ClassificationService {
   }
 
   async deleteMedicinePackaging(packagingId: string) {
+    const pId = parseBigInt(packagingId, 'Packaging ID');
+    const existing = await this.prisma.medicinePackaging.findUnique({
+      where: { id: pId }
+    });
+    if (!existing) {
+      throw new NotFoundException(`Packaging conversion record with ID ${packagingId} not found`);
+    }
     await this.prisma.medicinePackaging.delete({
-      where: { id: BigInt(packagingId) }
+      where: { id: pId }
     });
     return { success: true, message: 'Packaging conversion deleted' };
   }

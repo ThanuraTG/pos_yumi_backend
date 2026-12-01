@@ -1,6 +1,6 @@
-import { Controller, Post, Body, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Post, Body, Get, Param, Query, UseGuards, BadRequestException } from '@nestjs/common';
 import { SalesService } from './sales.service';
-import { CreateSaleDto } from './dto/create-sale.dto';
+import { CreateSaleDto, PaymentInputDto } from './dto/create-sale.dto';
 import { CreateSalesReturnDto } from './dto/sales-return.dto';
 import { SyncOfflineSalesDto } from './dto/sync-offline.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -151,9 +151,9 @@ export class SalesController {
   @RequirePermissions('sales.create')
   async recordPayment(
     @Param('id') id: string,
-    @Body() body: { method: any; amount: number; referenceCode?: string }
+    @Body() body: PaymentInputDto
   ) {
-    return await this.salesService.recordPayment(id, body.method, body.amount, body.referenceCode);
+    return await this.salesService.recordPayment(id, body.method, Number(body.amount), body.referenceCode);
   }
 
   @Post('invoices/:id/reprint')

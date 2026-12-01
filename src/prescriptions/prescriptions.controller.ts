@@ -1,4 +1,5 @@
-import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Body, Param, Query, Res, UseGuards } from '@nestjs/common';
+import { Response } from 'express';
 import { PrescriptionsService } from './prescriptions.service';
 import { CreatePrescriptionDto, UpdatePrescriptionStatusDto, UploadPrescriptionScanDto } from './dto/create-prescription.dto';
 import { PrescriptionStatus } from '@prisma/client';
@@ -20,6 +21,13 @@ export class PrescriptionsController {
     return await this.prescriptionsService.findAll(search, status);
   }
 
+  @Get('scans/:filename')
+  @RequirePermissions('prescriptions.view')
+  async getScanFile(@Param('filename') filename: string, @Res() res: Response) {
+    const filePath = this.prescriptionsService.resolveScanFilePath(filename);
+    return res.sendFile(filePath);
+  }
+
   @Get(':id')
   @RequirePermissions('prescriptions.view')
   async findOne(@Param('id') id: string) {
@@ -27,13 +35,13 @@ export class PrescriptionsController {
   }
 
   @Post('upload-scan')
-  @RequirePermissions('prescriptions.view')
+  @RequirePermissions('prescriptions.dispense')
   async uploadScan(@Body() dto: UploadPrescriptionScanDto) {
     return await this.prescriptionsService.saveScanFile(dto.imageBase64, dto.filename);
   }
 
   @Post()
-  @RequirePermissions('prescriptions.view')
+  @RequirePermissions('prescriptions.dispense')
   async create(@Body() dto: CreatePrescriptionDto) {
     return await this.prescriptionsService.create(dto);
   }

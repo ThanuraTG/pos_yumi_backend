@@ -2,7 +2,7 @@ import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ReportsService } from './reports.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
-import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { RequirePermissions, RequireAnyPermission } from '../common/decorators/require-permissions.decorator';
 
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('reports')
@@ -10,6 +10,7 @@ export class ReportsController {
   constructor(private readonly reportsService: ReportsService) {}
 
   @Get('dashboard-overview')
+  @RequireAnyPermission('reports.view_profit', 'reports.view_pnl', 'reports.view_sales', 'sales.view_all', 'medicines.view')
   async getDashboardOverview(
     @Query('period') period?: string,
     @Query('dateFrom') dateFrom?: string,
@@ -28,7 +29,7 @@ export class ReportsController {
   }
 
   @Get('pnl')
-  @RequirePermissions('reports.view_profit')
+  @RequireAnyPermission('reports.view_pnl', 'reports.view_profit')
   async getPnlStatement(
     @Query('dateFrom') dateFrom?: string,
     @Query('dateTo') dateTo?: string
@@ -37,7 +38,7 @@ export class ReportsController {
   }
 
   @Get('profit')
-  @RequirePermissions('reports.view_profit')
+  @RequireAnyPermission('reports.view_profit', 'reports.view_pnl')
   async getProfitReport(
     @Query('dateFrom') dateFrom?: string,
     @Query('dateTo') dateTo?: string
@@ -60,7 +61,9 @@ export class ReportsController {
   @Get('expiry')
   @RequirePermissions('reports.view_inventory')
   async getExpiryReport(@Query('days') days?: string) {
-    return await this.reportsService.getExpiryReport(days ? +days : 60);
+    const parsedDays = days !== undefined && days !== '' ? Number(days) : 60;
+    const safeDays = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.min(Math.floor(parsedDays), 3650) : 60;
+    return await this.reportsService.getExpiryReport(safeDays);
   }
 
   @Get('purchases')
@@ -106,7 +109,7 @@ export class ReportsController {
   }
 
   @Get('customers-summary')
-  @RequirePermissions('customers.view')
+  @RequireAnyPermission('reports.view_sales', 'customers.manage')
   async getCustomersSummary() {
     return await this.reportsService.getCustomersReport();
   }

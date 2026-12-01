@@ -46,7 +46,16 @@ export class WhatsappWebhookController {
   @Public()
   @Post('webhook')
   @HttpCode(HttpStatus.OK)
-  async handleWebhook(@Body() body: any, @Res() res: Response) {
+  async handleWebhook(@Req() req: Request, @Body() body: any, @Res() res: Response) {
+    const signature = (req.headers['x-hub-signature-256'] || req.headers['X-Hub-Signature-256']) as string | undefined;
+    const rawPayload = (req as any).rawBody || body;
+
+    const isValid = this.notificationsService.verifyWebhookSignature(rawPayload, signature);
+    if (!isValid) {
+      this.logger.warn('Rejected WhatsApp Webhook: Invalid or missing X-Hub-Signature-256');
+      return res.status(HttpStatus.UNAUTHORIZED).type('text/plain').send('Invalid signature');
+    }
+
     res.status(HttpStatus.OK).type('text/plain').send('EVENT_RECEIVED');
     try {
       await this.notificationsService.processWhatsAppWebhook(body);

@@ -1,10 +1,11 @@
 import { Controller, Get, Post, Body, Patch, Param, Query, UseGuards } from '@nestjs/common';
 import { BatchesService } from './batches.service';
 import { CreateBatchDto } from './dto/create-batch.dto';
+import { ReturnToSupplierDto, UpdateBatchDto } from './dto/batch-actions.dto';
 import { BatchStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
-import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { RequirePermissions, RequireAnyPermission } from '../common/decorators/require-permissions.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 
 @UseGuards(JwtAuthGuard, PermissionsGuard)
@@ -53,9 +54,9 @@ export class BatchesController {
   }
 
   @Post('return-supplier')
-  @RequirePermissions('batches.quarantine')
+  @RequireAnyPermission('purchases.receive_grn', 'suppliers.manage')
   async returnToSupplier(
-    @Body() body: { batchId: string; quantity: number; reason: string },
+    @Body() body: ReturnToSupplierDto,
     @CurrentUser('sub') userId: string
   ) {
     return await this.batchesService.returnToSupplier(body.batchId, body.quantity, body.reason, userId);
@@ -73,15 +74,19 @@ export class BatchesController {
 
   @Patch(':id/quarantine')
   @RequirePermissions('batches.quarantine')
-  async quarantine(@Param('id') id: string, @Body('reason') reason?: string) {
-    return await this.batchesService.quarantineBatch(id, reason);
+  async quarantine(
+    @Param('id') id: string,
+    @Body('reason') reason?: string,
+    @CurrentUser('sub') userId?: string
+  ) {
+    return await this.batchesService.quarantineBatch(id, reason, userId);
   }
 
   @Patch(':id')
-  @RequirePermissions('batches.quarantine')
+  @RequireAnyPermission('batches.create', 'inventory.approve_adjustment')
   async update(
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: UpdateBatchDto,
     @CurrentUser('sub') userId: string
   ) {
     return await this.batchesService.update(id, body, userId);

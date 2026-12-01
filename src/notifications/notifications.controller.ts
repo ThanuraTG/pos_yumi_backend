@@ -10,11 +10,13 @@ import {
   Res,
   HttpCode,
   HttpStatus,
-  Logger
+  Logger,
+  BadRequestException
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { NotificationsService } from './notifications.service';
 import { SendWhatsappReminderDto } from './dto/send-reminder.dto';
+import { SendCustomNotificationDto } from './dto/send-custom.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
@@ -55,7 +57,16 @@ export class NotificationsController {
   @Public()
   @Post('whatsapp/webhook')
   @HttpCode(HttpStatus.OK)
-  async handleWebhook(@Body() body: any, @Res() res: Response) {
+  async handleWebhook(@Req() req: Request, @Body() body: any, @Res() res: Response) {
+    const signature = (req.headers['x-hub-signature-256'] || req.headers['X-Hub-Signature-256']) as string | undefined;
+    const rawPayload = (req as any).rawBody || body;
+
+    const isValid = this.notificationsService.verifyWebhookSignature(rawPayload, signature);
+    if (!isValid) {
+      this.logger.warn('Rejected WhatsApp Webhook: Invalid or missing X-Hub-Signature-256');
+      return res.status(HttpStatus.UNAUTHORIZED).type('text/plain').send('Invalid signature');
+    }
+
     // Immediately return 200 OK to acknowledge receipt to Meta
     res.status(HttpStatus.OK).type('text/plain').send('EVENT_RECEIVED');
 
@@ -104,7 +115,8 @@ export class NotificationsController {
   }
 
   @Post('whatsapp/send-custom')
-  async sendCustom(@Body() dto: { phone: string; templateName?: string; customerId?: string; customText?: string; params?: any; isTransactional?: boolean }) {
+  @RequirePermissions('customers.manage')
+  async sendCustom(@Body() dto: SendCustomNotificationDto) {
     return await this.notificationsService.sendCustomMessage(dto);
   }
 
@@ -117,7 +129,11 @@ export class NotificationsController {
   @Post('whatsapp/dispatch-schedule')
   @RequirePermissions('settings.manage')
   async dispatchSchedule(@Body('timeSlot') timeSlot: 'MORNING' | 'AFTERNOON' | 'NIGHT') {
-    return await this.notificationsService.dispatchDailyReminders(timeSlot || 'MORNING');
+    const slot = timeSlot || 'MORNING';
+    if (typeof slot !== 'string' || !['MORNING', 'AFTERNOON', 'NIGHT'].includes(slot.toUpperCase())) {
+      throw new BadRequestException("timeSlot must be one of: 'MORNING', 'AFTERNOON', 'NIGHT'");
+    }
+    return await this.notificationsService.dispatchDailyReminders(slot.toUpperCase() as 'MORNING' | 'AFTERNOON' | 'NIGHT');
   }
 }
 

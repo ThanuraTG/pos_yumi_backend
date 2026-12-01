@@ -1,12 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { parseBigInt, normalizePagination } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class AuditLogsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(page = 1, limit = 50, entityType?: string, action?: string) {
-    const skip = (page - 1) * limit;
+  async findAll(rawPage = 1, rawLimit = 50, entityType?: string, action?: string) {
+    const { page, limit, skip } = normalizePagination(rawPage, rawLimit, 50, 200);
     const where: any = {};
     if (entityType) where.entityType = entityType;
     if (action) where.action = action;
@@ -49,10 +50,10 @@ export class AuditLogsService {
   }) {
     return await this.prisma.auditLog.create({
       data: {
-        userId: data.userId ? BigInt(data.userId) : null,
+        userId: data.userId ? parseBigInt(data.userId, 'User ID') : null,
         action: data.action,
         entityType: data.entityType,
-        entityId: data.entityId ? BigInt(data.entityId) : null,
+        entityId: data.entityId ? parseBigInt(data.entityId, 'Entity ID') : null,
         ipAddress: data.ipAddress || null,
         userAgent: data.userAgent || null,
         beforeData: data.beforeData || null,

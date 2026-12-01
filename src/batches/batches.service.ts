@@ -1,17 +1,21 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { CreateBatchDto } from './dto/create-batch.dto';
 import { BatchStatus, MovementType } from '@prisma/client';
+import { randomBytes } from 'crypto';
+import { parseBigInt, parseValidDate } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class BatchesService {
+  private readonly logger = new Logger(BatchesService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async findAll(medicineId?: string, status?: BatchStatus, expiringDays?: number) {
     const where: any = {};
 
     if (medicineId) {
-      where.medicineId = BigInt(medicineId);
+      where.medicineId = parseBigInt(medicineId, 'Medicine ID');
     }
 
     if (status) {
@@ -60,8 +64,8 @@ export class BatchesService {
   async getFefoBatches(medicineId: string) {
     return await this.prisma.medicineBatch.findMany({
       where: {
-        medicineId: BigInt(medicineId),
-        status: BatchStatus.ACTIVE,
+        medicineId: parseBigInt(medicineId, 'Medicine ID'),
+        status: { in: [BatchStatus.ACTIVE, BatchStatus.NEAR_EXPIRY] },
         quantityOnHand: { gt: 0 },
         expiryDate: { gt: new Date() } // Lock out expired batches
       },
@@ -70,6 +74,9 @@ export class BatchesService {
   }
 
   async allocateFefo(medicineId: string, requestedQty: number) {
+    if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
+      throw new BadRequestException('Requested allocation quantity must be greater than 0');
+    }
     const batches = await this.getFefoBatches(medicineId);
 
     const allocations: Array<{
@@ -108,43 +115,70 @@ export class BatchesService {
     };
   }
 
-  async quarantineBatch(id: string, reason?: string) {
+  async quarantineBatch(id: string, reason?: string, userId?: string) {
+    const batchId = parseBigInt(id, 'Batch ID');
     const batch = await this.prisma.medicineBatch.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: batchId }
     });
     if (!batch) throw new NotFoundException('Batch not found');
 
-    return await this.prisma.medicineBatch.update({
-      where: { id: batch.id },
-      data: { status: BatchStatus.QUARANTINED }
+    const resolvedUserId = userId ? parseBigInt(userId, 'User ID') : null;
+
+    return await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.medicineBatch.update({
+        where: { id: batch.id },
+        data: { status: BatchStatus.QUARANTINED }
+      });
+
+      if (resolvedUserId) {
+        await tx.stockMovement.create({
+          data: {
+            batchId: batch.id,
+            movementType: MovementType.PHYSICAL_COUNT_VARIANCE,
+            quantityDelta: 0,
+            balanceAfter: batch.quantityOnHand,
+            referenceType: 'BATCH_QUARANTINED',
+            referenceId: batch.id,
+            userId: resolvedUserId,
+            note: `Batch Quarantined: ${reason || 'Quality / Safety Review'}`
+          }
+        });
+      }
+
+      return updated;
     });
   }
 
   async create(dto: CreateBatchDto, userId?: string) {
-    const expiry = new Date(dto.expiryDate);
+    const medicineId = parseBigInt(dto.medicineId, 'Medicine ID');
+    const expiry = parseValidDate(dto.expiryDate, 'Expiry date');
     if (expiry <= new Date()) {
       throw new BadRequestException('Cannot create a batch that is already expired');
     }
 
-    const mfg = dto.mfgDate ? new Date(dto.mfgDate) : null;
+    const mfg = dto.mfgDate ? parseValidDate(dto.mfgDate, 'Manufacturing date') : null;
+    const resolvedUserId = userId ? parseBigInt(userId, 'User ID') : null;
+    if (dto.quantityOnHand > 0 && !resolvedUserId) {
+      throw new BadRequestException('Authenticated user ID is required to record initial batch stock');
+    }
 
-    const batch = await this.prisma.medicineBatch.create({
-      data: {
-        medicineId: BigInt(dto.medicineId),
-        batchNumber: dto.batchNumber,
-        mfgDate: mfg,
-        expiryDate: expiry,
-        costPrice: dto.costPrice,
-        sellingPrice: dto.sellingPrice,
-        quantityOnHand: dto.quantityOnHand,
-        rackLocation: dto.rackLocation || null,
-        status: BatchStatus.ACTIVE
-      }
-    });
+    return await this.prisma.$transaction(async (tx) => {
+      const batch = await tx.medicineBatch.create({
+        data: {
+          medicineId,
+          batchNumber: dto.batchNumber,
+          mfgDate: mfg,
+          expiryDate: expiry,
+          costPrice: dto.costPrice,
+          sellingPrice: dto.sellingPrice,
+          quantityOnHand: dto.quantityOnHand,
+          rackLocation: dto.rackLocation || null,
+          status: BatchStatus.ACTIVE
+        }
+      });
 
-    if (dto.quantityOnHand > 0 && userId) {
-      try {
-        await this.prisma.stockMovement.create({
+      if (dto.quantityOnHand > 0 && resolvedUserId) {
+        await tx.stockMovement.create({
           data: {
             batchId: batch.id,
             movementType: MovementType.PURCHASE,
@@ -152,16 +186,14 @@ export class BatchesService {
             balanceAfter: dto.quantityOnHand,
             referenceType: 'INITIAL_STOCK',
             referenceId: batch.id,
-            userId: BigInt(userId),
+            userId: resolvedUserId,
             note: 'Initial batch opening stock'
           }
         });
-      } catch (e) {
-        // Log movement error non-blocking
       }
-    }
 
-    return batch;
+      return batch;
+    });
   }
 
   async update(
@@ -183,8 +215,9 @@ export class BatchesService {
     },
     userId?: string
   ) {
+    const batchId = parseBigInt(id, 'Batch ID');
     const batch = await this.prisma.medicineBatch.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: batchId },
       include: { medicine: true }
     });
     if (!batch) throw new NotFoundException('Batch not found');
@@ -198,18 +231,31 @@ export class BatchesService {
       batchUpdates.batchNumber = data.batchNumber.trim().toUpperCase();
     }
     if (data.mfgDate !== undefined) {
-      batchUpdates.mfgDate = data.mfgDate ? new Date(data.mfgDate) : null;
+      batchUpdates.mfgDate = data.mfgDate ? parseValidDate(data.mfgDate, 'Manufacturing date') : null;
     }
     if (data.expiryDate !== undefined && data.expiryDate) {
-      batchUpdates.expiryDate = new Date(data.expiryDate);
+      batchUpdates.expiryDate = parseValidDate(data.expiryDate, 'Expiry date');
+    }
+
+    const effectiveExpiry = batchUpdates.expiryDate ? new Date(batchUpdates.expiryDate) : new Date(batch.expiryDate);
+    if ((data.status === BatchStatus.ACTIVE || data.status === BatchStatus.NEAR_EXPIRY) && effectiveExpiry <= new Date()) {
+      throw new BadRequestException('Cannot set an expired batch to ACTIVE or NEAR_EXPIRY');
     }
 
     let qtyDelta = 0;
     if (data.quantityOnHand !== undefined) {
       const oldQty = Number(batch.quantityOnHand);
       const newQty = Number(data.quantityOnHand);
+      if (newQty < 0) {
+        throw new BadRequestException('Quantity on hand cannot be negative');
+      }
       qtyDelta = newQty - oldQty;
       batchUpdates.quantityOnHand = newQty;
+    }
+
+    const resolvedUserId = userId ? parseBigInt(userId, 'User ID') : null;
+    if (qtyDelta !== 0 && !resolvedUserId) {
+      throw new BadRequestException('A valid user ID is required to record stock adjustments');
     }
 
     return await this.prisma.$transaction(async (tx) => {
@@ -257,24 +303,20 @@ export class BatchesService {
       }
 
       // Record Stock Movement if quantity changed
-      if (qtyDelta !== 0) {
+      if (qtyDelta !== 0 && resolvedUserId) {
         const movementType = qtyDelta > 0 ? MovementType.PURCHASE : MovementType.PHYSICAL_COUNT_VARIANCE;
-        try {
-          await tx.stockMovement.create({
-            data: {
-              batchId: batch.id,
-              movementType,
-              quantityDelta: qtyDelta,
-              balanceAfter: Number(data.quantityOnHand),
-              referenceType: 'MANUAL_STOCK_UPDATE',
-              referenceId: batch.id,
-              userId: userId ? BigInt(userId) : null,
-              note: data.reason || `Direct stock update (${qtyDelta > 0 ? '+' : ''}${qtyDelta} units)`
-            }
-          });
-        } catch (e) {
-          // Log movement error non-blocking
-        }
+        await tx.stockMovement.create({
+          data: {
+            batchId: batch.id,
+            movementType,
+            quantityDelta: qtyDelta,
+            balanceAfter: Number(data.quantityOnHand),
+            referenceType: 'MANUAL_STOCK_UPDATE',
+            referenceId: batch.id,
+            userId: resolvedUserId,
+            note: data.reason || `Direct stock update (${qtyDelta > 0 ? '+' : ''}${qtyDelta} units)`
+          }
+        });
       }
 
       return updatedBatch;
@@ -282,19 +324,21 @@ export class BatchesService {
   }
 
   async transferLocation(id: string, newLocation: string, userId?: string) {
+    const batchId = parseBigInt(id, 'Batch ID');
     const batch = await this.prisma.medicineBatch.findUnique({
-      where: { id: BigInt(id) }
+      where: { id: batchId }
     });
     if (!batch) throw new NotFoundException('Batch not found');
 
     const previousLocation = batch.rackLocation || 'Unassigned';
+    const resolvedUserId = userId ? parseBigInt(userId, 'User ID') : null;
 
     const updated = await this.prisma.medicineBatch.update({
       where: { id: batch.id },
       data: { rackLocation: newLocation }
     });
 
-    if (userId) {
+    if (resolvedUserId) {
       try {
         await this.prisma.stockMovement.create({
           data: {
@@ -304,12 +348,12 @@ export class BatchesService {
             balanceAfter: batch.quantityOnHand,
             referenceType: 'LOCATION_TRANSFER',
             referenceId: batch.id,
-            userId: BigInt(userId),
+            userId: resolvedUserId,
             note: `Location relocated from "${previousLocation}" to "${newLocation}"`
           }
         });
-      } catch (e) {
-        // ignore
+      } catch (e: any) {
+        this.logger.error(`Failed to record location transfer movement: ${e.message}`);
       }
     }
 
@@ -317,8 +361,17 @@ export class BatchesService {
   }
 
   async returnToSupplier(batchId: string, quantity: number, reason: string, userId?: string) {
+    const parsedBatchId = parseBigInt(batchId, 'Batch ID');
     const batch = await this.prisma.medicineBatch.findUnique({
-      where: { id: BigInt(batchId) }
+      where: { id: parsedBatchId },
+      include: {
+        medicine: true,
+        purchaseItems: {
+          include: { purchase: true },
+          orderBy: { id: 'desc' },
+          take: 1
+        }
+      }
     });
     if (!batch) throw new NotFoundException('Batch not found');
 
@@ -327,7 +380,15 @@ export class BatchesService {
       throw new BadRequestException(`Invalid return quantity. Maximum returnable: ${currentQty}`);
     }
 
+    const resolvedUserId = userId ? parseBigInt(userId, 'User ID') : null;
+    if (!resolvedUserId) {
+      throw new BadRequestException('Valid user ID is required to process supplier return');
+    }
+
+    const supplierId = batch.purchaseItems?.[0]?.purchase?.supplierId || batch.medicine?.supplierId;
     const newQty = currentQty - quantity;
+    const unitCost = Number(batch.costPrice);
+    const returnTotal = unitCost * quantity;
 
     return await this.prisma.$transaction(async (tx) => {
       const updatedBatch = await tx.medicineBatch.update({
@@ -335,17 +396,45 @@ export class BatchesService {
         data: { quantityOnHand: newQty }
       });
 
-      if (userId) {
-        await tx.stockMovement.create({
+      await tx.stockMovement.create({
+        data: {
+          batchId: batch.id,
+          movementType: MovementType.PURCHASE_RETURN,
+          quantityDelta: -quantity,
+          balanceAfter: newQty,
+          referenceType: 'SUPPLIER_RETURN',
+          referenceId: batch.id,
+          userId: resolvedUserId!,
+          note: `Supplier Return: ${reason || 'Damaged / Expired / Recalled'}`
+        }
+      });
+
+      if (supplierId) {
+        const prPrefix = process.env.PURCHASE_RETURN_PREFIX || 'PR';
+        const returnNumber = `${prPrefix}-${Date.now()}-${randomBytes(2).toString('hex').toUpperCase()}`;
+        await tx.purchaseReturn.create({
           data: {
-            batchId: batch.id,
-            movementType: MovementType.PURCHASE_RETURN,
-            quantityDelta: -quantity,
-            balanceAfter: newQty,
-            referenceType: 'SUPPLIER_RETURN',
-            referenceId: batch.id,
-            userId: BigInt(userId),
-            note: `Supplier Return: ${reason || 'Damaged / Expired / Recalled'}`
+            returnNumber,
+            supplierId,
+            totalAmount: returnTotal,
+            notes: `Batch ${batch.batchNumber} return: ${reason || 'Defective / Expired'}`,
+            items: {
+              create: [
+                {
+                  batchId: batch.id,
+                  returnQuantity: quantity,
+                  unitCost,
+                  lineTotal: returnTotal
+                }
+              ]
+            }
+          }
+        });
+
+        await tx.supplier.update({
+          where: { id: supplierId },
+          data: {
+            currentBalance: { decrement: returnTotal }
           }
         });
       }

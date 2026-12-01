@@ -50,8 +50,8 @@ export class TransformInterceptor<T>
     const req = ctx.getRequest();
     const response = ctx.getResponse();
 
-    // Bypass standard JSON wrapper for Meta WhatsApp Webhooks so raw challenge string is returned
-    if (req.url && (req.url.includes('webhook') || req.url.includes('/whatsapp/'))) {
+    // Bypass standard JSON wrapper only for Meta WhatsApp Webhook endpoints so raw challenge string is returned
+    if (req.url && req.url.includes('/notifications/whatsapp/webhook')) {
       return next.handle();
     }
 

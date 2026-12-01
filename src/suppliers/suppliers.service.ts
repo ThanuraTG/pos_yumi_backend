@@ -1,7 +1,9 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { CreateSupplierDto, RecordSupplierPaymentDto } from './dto/create-supplier.dto';
 import { Prisma, SupplierPayMethod } from '@prisma/client';
+import { generateRefCode } from '../common/utils/code-generator.util';
+import { parseBigInt } from '../common/utils/parse-id.util';
 
 @Injectable()
 export class SuppliersService {
@@ -39,8 +41,9 @@ export class SuppliersService {
   }
 
   async findOne(id: string) {
+    const supplierId = parseBigInt(id, 'Supplier ID');
     const supplier = await this.prisma.supplier.findUnique({
-      where: { id: BigInt(id) },
+      where: { id: supplierId },
       include: {
         purchases: {
           take: 10,
@@ -101,8 +104,12 @@ export class SuppliersService {
     if (dto.paymentTerms !== undefined) data.paymentTerms = dto.paymentTerms;
     if (dto.creditLimit !== undefined) data.creditLimit = new Prisma.Decimal(dto.creditLimit);
 
+    const supplierId = parseBigInt(id, 'Supplier ID');
+    const existing = await this.prisma.supplier.findUnique({ where: { id: supplierId } });
+    if (!existing) throw new NotFoundException(`Supplier ${id} not found`);
+
     const supplier = await this.prisma.supplier.update({
-      where: { id: BigInt(id) },
+      where: { id: supplierId },
       data
     });
 
@@ -114,28 +121,33 @@ export class SuppliersService {
   }
 
   async recordPayment(supplierId: string, userId: string, dto: RecordSupplierPaymentDto) {
+    const parsedSupplierId = parseBigInt(supplierId, 'Supplier ID');
+    const parsedUserId = parseBigInt(userId, 'User ID');
+    if (!dto.amount || Number(dto.amount) <= 0) {
+      throw new BadRequestException('Payment amount must be greater than zero');
+    }
     const supplier = await this.prisma.supplier.findUnique({
-      where: { id: BigInt(supplierId) }
+      where: { id: parsedSupplierId }
     });
     if (!supplier) throw new NotFoundException(`Supplier ${supplierId} not found`);
 
-    const paymentNumber = `SP-${Date.now()}`;
+    const paymentNumber = generateRefCode('SP');
 
     return await this.prisma.$transaction(async (tx) => {
       const payment = await tx.supplierPayment.create({
         data: {
           paymentNumber,
-          supplierId: BigInt(supplierId),
+          supplierId: parsedSupplierId,
           amount: new Prisma.Decimal(dto.amount),
           paymentMethod: dto.paymentMethod,
           paymentReference: dto.paymentReference,
-          createdBy: BigInt(userId)
+          createdBy: parsedUserId
         }
       });
 
       // Deduct paid amount from supplier's outstanding current balance
       const updatedSupplier = await tx.supplier.update({
-        where: { id: BigInt(supplierId) },
+        where: { id: parsedSupplierId },
         data: {
           currentBalance: {
             decrement: new Prisma.Decimal(dto.amount)

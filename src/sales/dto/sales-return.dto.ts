@@ -5,7 +5,8 @@ import {
   ValidateNested,
   IsNumber,
   Min,
-  IsEnum
+  IsEnum,
+  IsOptional
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { RestockStatus, RefundMethod } from '@prisma/client';
@@ -26,9 +27,9 @@ export class ReturnItemInputDto {
 }
 
 export class CreateSalesReturnDto {
-  @IsNotEmpty()
+  @IsOptional()
   @IsString()
-  saleId: string;
+  saleId?: string;
 
   @IsNotEmpty()
   @IsString()
@@ -43,5 +44,9 @@ export class CreateSalesReturnDto {
   @ValidateNested({ each: true })
   @Type(() => ReturnItemInputDto)
   items: ReturnItemInputDto[];
+
+  @IsOptional()
+  @IsString()
+  managerPin?: string;
 }
 
